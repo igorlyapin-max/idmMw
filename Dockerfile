@@ -1,25 +1,18 @@
 FROM node:22-bookworm AS node-build-base
 COPY certs/customer-ca /usr/local/share/idmmw/customer-ca
+COPY scripts/check-customer-ca.cjs /usr/local/share/idmmw/check-customer-ca.cjs
 ARG CUSTOMER_CA_REQUIRED=false
 RUN set -eu; \
   ca_dir=/usr/local/share/idmmw/customer-ca; \
   ca_bundle=/usr/local/share/ca-certificates/idmmw/customer-ca.crt; \
   system_bundle=/etc/ssl/certs/ca-certificates.crt; \
-  ca_files=/tmp/idmmw-customer-ca-files; \
-  find "$ca_dir" -type f \( -name '*.crt' -o -name '*.pem' \) -print | sort > "$ca_files"; \
-  if [ -s "$ca_files" ]; then \
-    mkdir -p "$(dirname "$ca_bundle")" /etc/ssl/certs; \
-    while IFS= read -r cert_file; do cat "$cert_file"; printf '\n'; done < "$ca_files" > "$ca_bundle"; \
+  mkdir -p "$(dirname "$ca_bundle")" /etc/ssl/certs; \
+  node /usr/local/share/idmmw/check-customer-ca.cjs "$ca_dir" > "$ca_bundle"; \
+  if [ -s "$ca_bundle" ]; then \
     if command -v update-ca-certificates >/dev/null 2>&1; then update-ca-certificates; fi; \
     if [ -f "$system_bundle" ]; then cat "$ca_bundle" >> "$system_bundle"; else cp "$ca_bundle" "$system_bundle"; fi; \
     if command -v npm >/dev/null 2>&1; then npm config set cafile "$system_bundle" --global; fi; \
-	  elif [ "$CUSTOMER_CA_REQUIRED" = "true" ]; then \
-	    echo "CUSTOMER_CA_REQUIRED=true but no certs/customer-ca/*.crt or *.pem was provided" >&2; \
-	    exit 1; \
-	  fi; \
-	  mkdir -p "$(dirname "$ca_bundle")"; \
-	  touch "$ca_bundle"; \
-	  rm -f "$ca_files"
+  fi
 ENV NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/idmmw/customer-ca.crt
 
 FROM node-build-base AS backend-build
@@ -42,6 +35,10 @@ RUN case "${PRISMA_SCHEMA}" in \
 
 COPY nest-cli.json tsconfig.json tsconfig.build.json ./
 COPY src ./src
+RUN set -eu; \
+  for file in secrets.module.ts secret-resolver.service.ts indeed-pam-aapm.client.ts; do \
+    test -s "src/secrets/$file" || { echo "Missing src/secrets/$file in backend build context; check .dockerignore and the Git checkout" >&2; exit 1; }; \
+  done
 RUN npm run build
 RUN npm prune --omit=dev
 
@@ -75,26 +72,10 @@ COPY idm-emulator ./
 RUN npm run build
 
 FROM node:22-bookworm-slim AS runtime
-COPY certs/customer-ca /usr/local/share/idmmw/customer-ca
+COPY --from=node-build-base /usr/local/share/ca-certificates/idmmw/customer-ca.crt /usr/local/share/ca-certificates/idmmw/customer-ca.crt
+# Bookworm slim has no public trust bundle until apt installs ca-certificates.
+COPY --from=node-build-base /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY apt/debian.sources /etc/apt/sources.list.d/debian.sources
-ARG CUSTOMER_CA_REQUIRED=false
-RUN set -eu; \
-  ca_dir=/usr/local/share/idmmw/customer-ca; \
-  ca_bundle=/usr/local/share/ca-certificates/idmmw/customer-ca.crt; \
-  system_bundle=/etc/ssl/certs/ca-certificates.crt; \
-  ca_files=/tmp/idmmw-customer-ca-files; \
-  find "$ca_dir" -type f \( -name '*.crt' -o -name '*.pem' \) -print | sort > "$ca_files"; \
-  if [ -s "$ca_files" ]; then \
-    mkdir -p "$(dirname "$ca_bundle")" /etc/ssl/certs; \
-    while IFS= read -r cert_file; do cat "$cert_file"; printf '\n'; done < "$ca_files" > "$ca_bundle"; \
-    if command -v update-ca-certificates >/dev/null 2>&1; then update-ca-certificates; fi; \
-    if [ -f "$system_bundle" ]; then cat "$ca_bundle" >> "$system_bundle"; else cp "$ca_bundle" "$system_bundle"; fi; \
-    if command -v npm >/dev/null 2>&1; then npm config set cafile "$system_bundle" --global; fi; \
-  elif [ "$CUSTOMER_CA_REQUIRED" = "true" ]; then \
-    echo "CUSTOMER_CA_REQUIRED=true but no certs/customer-ca/*.crt or *.pem was provided" >&2; \
-    exit 1; \
-  fi; \
-  rm -f "$ca_files"
 ENV NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/idmmw/customer-ca.crt
 
 WORKDIR /app
@@ -105,11 +86,9 @@ ENV PORT=3010
 RUN groupadd --system idmmw \
   && useradd --system --gid idmmw --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin idmmw
 
-RUN apt-get update \
+RUN apt-get update --error-on=any \
   && apt-get install -y --no-install-recommends ca-certificates openssl \
-  && if [ -s /usr/local/share/ca-certificates/idmmw/customer-ca.crt ]; then update-ca-certificates && cat /usr/local/share/ca-certificates/idmmw/customer-ca.crt >> /etc/ssl/certs/ca-certificates.crt; fi \
-  && mkdir -p /usr/local/share/ca-certificates/idmmw \
-  && touch /usr/local/share/ca-certificates/idmmw/customer-ca.crt \
+  && if [ -s "$NODE_EXTRA_CA_CERTS" ]; then update-ca-certificates && cat "$NODE_EXTRA_CA_CERTS" >> /etc/ssl/certs/ca-certificates.crt && npm config set cafile /etc/ssl/certs/ca-certificates.crt --global; fi \
   && rm -rf /var/lib/apt/lists/*
 
 COPY --from=backend-build /app/package.json /app/package-lock.json ./

@@ -19,7 +19,7 @@ Usage: scripts/build-verified-image.sh [options]
 
 Options:
   --profile dev-sqlite|dev-postgres|ha-yugabyte|ha-cockroach|sqlite-test
-  --image IMAGE
+  --image [REGISTRY[:PORT]/]REPOSITORY:TAG
   --prisma-schema PATH
   --push
   --no-runtime
@@ -33,6 +33,20 @@ log() {
   printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*" >&2
 }
 
+validate_image() {
+  local LC_ALL=C
+  local label='[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?'
+  local registry="($label(\\.$label)*|\\[[a-fA-F0-9:]+\\])(:[0-9]+)?"
+  local component='[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*'
+  local tag='[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}'
+  local pattern="^($registry/)?$component(/$component)*:$tag$"
+  local name="${1%:*}"
+  if [[ ! "$1" =~ $pattern || ${#name} -gt 255 ]]; then
+    echo "Invalid --image: expected [registry[:port]/]repository:tag, e.g. localhost:5000/idmmw:dev-sqlite-00.00.00.21" >&2
+    exit 2
+  fi
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --profile)
@@ -40,6 +54,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --image)
+      validate_image "${2:-}"
       IMAGE="${2:-}"
       shift 2
       ;;
@@ -111,7 +126,6 @@ cleanup() {
     docker image rm "$ARTIFACT_IMAGE" >/dev/null 2>&1 || true
   fi
 }
-trap cleanup EXIT INT TERM
 
 build_image() {
   local target_image="$1"
@@ -177,6 +191,7 @@ case "$(git status --porcelain --untracked-files=all)" in
 esac
 
 log "preflight passed"
+trap cleanup EXIT INT TERM
 build_image "$ARTIFACT_IMAGE" "unverified-local" "unknown"
 ARTIFACT_SHA256="$(extract_artifact_sha256 "$ARTIFACT_IMAGE")"
 log "runtime artifact digest=${ARTIFACT_SHA256}"

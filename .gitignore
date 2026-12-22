@@ -10,6 +10,12 @@ build/
 coverage/
 *.tsbuildinfo
 
+# Credential directories, except the NestJS source files
+secrets/
+!/src/secrets/
+/src/secrets/*
+!/src/secrets/*.ts
+
 # Environment variables
 .env
 .env.*
@@ -38,7 +44,6 @@ pnpm-debug.log*
 # Local dev / agent tooling
 AGENTS.md
 .codex/
-secrets/
 test-results/
 playwright-report/
 .tmp/

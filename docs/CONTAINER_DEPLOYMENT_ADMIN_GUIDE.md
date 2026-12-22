@@ -29,8 +29,10 @@ checksum, then verifies those values against the built image. A raw local
 If the build host reaches the corporate registry, package mirrors, npm proxy or
 other build-time endpoints through a private CA, place the CA files under
 `certs/customer-ca/` before running the helper. Accepted suffixes are `.crt` and
-`.pem`. The Dockerfile copies and activates that directory immediately after
-the external base `FROM`, before `npm ci` or `apt-get update`. Real CA files are
+`.pem`. Use only public CA certificates in PEM format directly in this directory.
+Docker validates the files and installs the same bundle in both stages after
+their external base `FROM`, before `npm ci` or `apt-get update`. Empty, malformed
+or non-CA inputs are rejected. Real CA files are
 ignored by Git but are included in the Docker build context.
 
 The runtime image also copies `apt/debian.sources` to
@@ -43,21 +45,41 @@ configuration, or the approved CI secret mechanism. For canonical verified
 builds, a customer-specific sources file must be part of the clean CI checkout,
 otherwise the clean-source gate correctly rejects the build.
 
+For `apt-get update` timeouts, check access to both the Debian and Debian
+security repositories from the build network. The slim stage receives the
+public and customer CA bundle before apt runs, so a signed HTTPS mirror can
+be used without disabling TLS or repository signature checks.
+
 Set `CUSTOMER_CA_REQUIRED=true` when the release build must fail closed if no
 customer CA is present:
 
 ```bash
 CUSTOMER_CA_REQUIRED=true bash scripts/build-verified-image.sh \
   --profile dev-sqlite \
-  --image REPLACE_REGISTRY/idmmw:dev-sqlite \
+  --image "localhost:5000/idmmw:dev-sqlite-$(cat VERSION)" \
   --push
 ```
+
+Replace `localhost:5000` with the approved registry. Use a single tag after
+the repository: `idmmw:dev-sqlite-00.00.00.21`, not `idmmw:dev-sqlite:00.00.00.21`.
+The colon in the registry port is independent. Set `IDMMW_IMAGE` to the same
+full reference in the deployment env. Omit `--push` for local verification.
+
+If the backend reports missing `src/secrets/*.ts` imports, verify that the
+checkout includes the NestJS modules and the matching `.dockerignore`. Only
+direct TypeScript files in that directory are application source. Do not copy
+credentials there. Run `bash scripts/test-docker-context.sh` to check Git and
+BuildKit filtering using synthetic files. After changing ignore rules, build a
+clean revision with the verified helper; a host TypeScript build cannot prove
+that Docker received all required files.
 
 The verified helper is Docker-first. It does not build `ui/dist` on the host and
 does not use host `npm` output as release evidence. The helper builds a
 temporary Docker image, extracts `/app/build/runtime-artifact.sha256` from that
 image, then builds the final `verified` image and checks the same digest through
-image labels, embedded files, `/health` and `/about`. Build logs contain
+image labels, embedded files, `/health` and `/about`. The SQLite smoke also
+checks `/ready`, `/metrics` and the served Admin UI inside the running container.
+Build logs contain
 timestamped phase markers for preflight, Docker build, digest extraction,
 runtime smoke and push; use those markers to identify slow registry, mirror or
 dependency phases.

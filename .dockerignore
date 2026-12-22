@@ -3,12 +3,19 @@
 AGENTS.md
 .agents
 .codex
+**/secrets
+# NestJS source, not a credentials directory. Expose only direct TS files.
+!src/secrets
+src/secrets/**
+!src/secrets/*.ts
+certs/customer-ca/*
+!certs/customer-ca/README.md
+!certs/customer-ca/*.crt
+!certs/customer-ca/*.pem
 .env
 .env.*
 **/.env
 **/.env.*
-**/secrets
-secrets
 logs
 .tmp
 test-results

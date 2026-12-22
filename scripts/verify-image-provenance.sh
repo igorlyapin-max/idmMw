@@ -117,6 +117,12 @@ log "verify embedded image files image=${IMAGE}"
 require_equal "/app/VERSION" "$(docker run --rm --entrypoint cat "$IMAGE" /app/VERSION)" "$EXPECTED_VERSION"
 require_equal "/app/build/runtime-artifact.sha256" "$(docker run --rm --entrypoint cat "$IMAGE" /app/build/runtime-artifact.sha256)" "$EXPECTED_ARTIFACT_SHA256"
 
+ACTUAL_SHA256="$(docker run --rm --entrypoint sh "$IMAGE_ID" -ec '
+  cd /app/ui/dist
+  find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
+')"
+require_equal "recomputed UI digest" "${ACTUAL_SHA256%% *}" "$EXPECTED_ARTIFACT_SHA256"
+
 if [ "$CHECK_RUNTIME" = "true" ]; then
   CONTAINER_NAME="idmmw-provenance-$$"
   cleanup() {
@@ -148,27 +154,38 @@ if [ "$CHECK_RUNTIME" = "true" ]; then
   RUNNING_IMAGE_ID="$(docker inspect --format '{{.Image}}' "$CONTAINER_NAME")"
   require_equal "running image id" "$RUNNING_IMAGE_ID" "$IMAGE_ID"
 
-  for _ in $(seq 1 60); do
-    if curl -fsS "http://127.0.0.1:${PORT}/health" >/tmp/idmmw-health-$$.json 2>/dev/null; then
-      break
-    fi
-    if [ "$(docker inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || echo false)" != "true" ]; then
-      echo "Container exited before /health became available" >&2
-      docker logs "$CONTAINER_NAME" >&2 || true
-      exit 1
-    fi
-    sleep 0.5
-  done
-
-  curl -fsS "http://127.0.0.1:${PORT}/health" >/tmp/idmmw-health-$$.json
-  curl -fsS "http://127.0.0.1:${PORT}/about" >/tmp/idmmw-about-$$.json
-  curl -fsS "http://127.0.0.1:${PORT}/metrics" | grep -q "idmmw_http_requests_total"
-
-  node - "$EXPECTED_VERSION" "$EXPECTED_REVISION" "$EXPECTED_SOURCE_CLEAN" "$EXPECTED_PROVENANCE" "$EXPECTED_ARTIFACT_SHA256" /tmp/idmmw-health-$$.json /tmp/idmmw-about-$$.json <<'NODE'
-const fs = require('fs');
-const [version, revision, sourceClean, provenance, artifact, healthPath, aboutPath] = process.argv.slice(2);
-const health = JSON.parse(fs.readFileSync(healthPath, 'utf8'));
-const about = JSON.parse(fs.readFileSync(aboutPath, 'utf8'));
+  # Run probes next to the service: the Docker daemon may be remote (CI DinD).
+  if ! docker exec -i "$CONTAINER_NAME" node --input-type=module - "$EXPECTED_VERSION" "$EXPECTED_REVISION" "$EXPECTED_SOURCE_CLEAN" "$EXPECTED_PROVENANCE" "$EXPECTED_ARTIFACT_SHA256" <<'NODE'
+import { setTimeout as delay } from 'node:timers/promises';
+import { readFileSync } from 'node:fs';
+const [version, revision, sourceClean, provenance, artifact] = process.argv.slice(2);
+async function get(path) {
+  const res = await fetch('http://127.0.0.1:3010' + path, { signal: AbortSignal.timeout(3000) });
+  if (!res.ok) throw new Error(path + ' HTTP ' + res.status);
+  return res;
+}
+let health;
+for (let attempt = 1; !health; attempt++) {
+  try {
+    health = await (await get('/health')).json();
+  } catch (error) {
+    if (attempt >= 60) throw error;
+    await delay(500);
+  }
+}
+const about = await (await get('/about')).json();
+const ready = await (await get('/ready')).json();
+if (ready.status !== 'ok') throw new Error('Service not ready');
+const metrics = await (await get('/metrics')).text();
+if (!metrics.includes('idmmw_http_requests_total')) throw new Error('HTTP metrics missing');
+const index = await (await get('/')).text();
+if (index !== readFileSync('/app/ui/dist/index.html', 'utf8')) throw new Error('Admin UI index mismatch');
+const entry = index.match(/src="(\/assets\/[^"/]+\.js)"/)?.[1];
+if (!entry) throw new Error('Missing Admin UI entry');
+const js = await (await get(entry)).text();
+if (js !== readFileSync('/app/ui/dist' + entry, 'utf8') || !js.includes(version)) {
+  throw new Error('Served Admin UI or version mismatch');
+}
 function assertBuild(label, payload) {
   if (!payload.build) throw new Error(`${label} has no build identity`);
   if (payload.build.version !== version) throw new Error(`${label} version mismatch`);
@@ -181,8 +198,10 @@ if (health.status !== 'ok') throw new Error('health status is not ok');
 assertBuild('health', health);
 assertBuild('about', about);
 NODE
-
-  rm -f /tmp/idmmw-health-$$.json /tmp/idmmw-about-$$.json
+  then
+    docker logs --tail 30 "$CONTAINER_NAME" >&2 || true
+    exit 1
+  fi
   log "runtime smoke passed image=${IMAGE}"
 fi
 
