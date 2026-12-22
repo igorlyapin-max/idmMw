@@ -174,13 +174,11 @@ export class PassworkConnectorService implements Connector {
           ? await this.resolveUserGroupMapping(config, data)
           : [];
       const response = await this.call(config, request);
+      if (this.rejected(response)) {
+        throw new Error('Passwork rejected the operation');
+      }
       if (payload.operation === 'user.create') {
-        await this.applyUserGroupMapping(
-          config,
-          data,
-          response,
-          mappedUserGroupIds,
-        );
+        await this.applyUserGroupMapping(config, response, mappedUserGroupIds);
       }
       this.logger.log(`Passwork ${payload.operation} succeeded`);
       return { success: true, data: response };
@@ -424,7 +422,6 @@ export class PassworkConnectorService implements Connector {
 
   private async applyUserGroupMapping(
     config: PassworkConfig,
-    data: Record<string, unknown>,
     response: unknown,
     groupIds: string[],
   ): Promise<void> {
@@ -432,20 +429,29 @@ export class PassworkConnectorService implements Connector {
       return;
     }
 
-    const userId =
-      this.responseId(response) ?? this.toOptionalString(data['id']);
+    const userId = this.responseId(response);
     if (!userId) {
       throw new Error(
         'Passwork user.create did not return user id for group mapping',
       );
     }
     for (const groupId of groupIds) {
-      await this.call(config, {
+      const result = await this.call(config, {
         method: 'POST',
         path: `/user-groups/${this.requireId(groupId)}/add-users`,
         body: { userIds: [userId] },
       });
+      if (this.rejected(result)) {
+        throw new Error('Passwork user created but group assignment failed');
+      }
     }
+  }
+
+  private rejected(result: unknown): boolean {
+    if (result === false) return true;
+    if (!result || typeof result !== 'object') return false;
+    const body = result as Record<string, unknown>;
+    return body.success === false || body.ok === false;
   }
 
   private async resolveGroupIds(
@@ -496,14 +502,14 @@ export class PassworkConnectorService implements Connector {
       return undefined;
     }
     const record = response as Record<string, unknown>;
-    return (
-      this.toOptionalString(record['id']) ??
-      (typeof record['data'] === 'object' && record['data'] !== null
-        ? this.toOptionalString(
-            (record['data'] as Record<string, unknown>)['id'],
-          )
-        : undefined)
-    );
+    const nested = record['data'];
+    const id =
+      record['id'] ??
+      (typeof nested === 'object' && nested !== null
+        ? (nested as Record<string, unknown>)['id']
+        : undefined);
+    if (typeof id === 'string') return id.trim() || undefined;
+    return Number.isSafeInteger(id) ? String(id) : undefined;
   }
 
   private withoutGenericGroups(

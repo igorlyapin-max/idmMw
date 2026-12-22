@@ -536,6 +536,92 @@ input[type='checkbox'] {
   width: min(980px, 100%);
 }
 
+.scim-dialog[open] {
+  display: grid;
+  width: min(570px, calc(100% - 32px));
+  margin: auto;
+  gap: 16px;
+  color: var(--color-text-strong);
+  overflow-wrap: anywhere;
+}
+
+.scim-rights {
+  min-width: 0;
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+}
+
+.scim-rights label {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 16px minmax(112px, 1fr) minmax(0, 1.2fr);
+  gap: 8px;
+  padding: 5px 0;
+}
+
+.scim-rights input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+}
+
+.scim-rights small {
+  color: var(--color-text-muted);
+}
+
+.scim-dialog .actions {
+  position: sticky;
+  bottom: -16px;
+  justify-content: flex-end;
+  padding: 10px 0;
+  background: var(--color-surface);
+}
+
+.scim-dialog::backdrop {
+  background: rgb(15 23 42 / 38%);
+}
+
+.scim-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  grid-auto-columns: auto;
+  align-items: end;
+  gap: 6px;
+}
+
+.scim-field input {
+  min-width: 0;
+}
+
+.scim-dialog .section-title-row {
+  flex-direction: row;
+  align-items: center;
+  margin: 0;
+}
+
+.scim-field output {
+  padding: 7px 8px;
+  border: 1px solid var(--color-border-control);
+  border-radius: 4px;
+  user-select: all;
+  white-space: normal;
+  word-break: break-all;
+}
+
+.scim-options, .scim-options label, .scim-dialog .button, .scim-dialog .actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.scim-options {
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
 .log-viewer {
   display: grid;
   gap: 8px;

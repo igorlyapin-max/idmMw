@@ -28,6 +28,10 @@ import { MssqlLoginConnectorService } from './implementations/mssql-login-connec
     LinuxConnectorService,
     MssqlLoginConnectorService,
   ],
-  exports: [ConnectorRegistry],
+  exports: [
+    ConnectorRegistry,
+    CmdbuildConnectorService,
+    PostgresRoleConnectorService,
+  ],
 })
 export class ConnectorsModule {}

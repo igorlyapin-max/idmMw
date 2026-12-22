@@ -17,6 +17,12 @@ Structured logs отправляются через pino в stdout/stderr. `LOG_
 | IF-009 | shutdown signal | `main.ts` | SIGINT/SIGTERM | signal, service URLs | без secrets |
 | IF-010 | metrics scrape | HTTP metrics middleware | request completion | method, normalized route, status, duration | без query values или bodies |
 | IF-011 | secret provider operation | secret resolver | success/failure при secret resolution | provider, reference id/path если безопасно, status | никогда не логировать resolved secret value или token |
+| IF-013 | `scim.completed`, `scim.request`, `scim.response` | SCIM | запрос | eventId, операция, метод, система, статус, длительность | без Authorization, фильтров и тел |
+| IF-003 | `scim.config.conflict`, `scim.directory.changed`, `scim.reconciled` | SCIM | конфликт или сверка | ID системы, версия каталога или операция | без ключа |
+| IF-013 | `scim.identity.conflict`, `scim.validation.failed`, `scim.directory.incomplete`, `scim.reconciliation.required`, `connector.groupMapping.failed` | SCIM | ошибка обработки | операция, статус | без значений атрибутов |
+| IF-006, IF-013 | `consultant.directory.request`, `consultant.directory.page`, `consultant.directory.completed`, `consultant.directory.failure` | ConsultantPlus | чтение каталога | система, операция, страницы, количество, длительность, этап ошибки | запрос и страницы только Verbose, без XML, email и cookie |
+| IF-013 | `consultant.user.verification`, `consultant.user.verification.failure` | ConsultantPlus | результат записи SCIM | eventId, операция, режим, статус | без атрибутов УЗ и секретов |
+| IF-003, IF-013 | `scim.settings`, `scim.credentials.rotated`, `scim.reconciled` | Администрирование | настройка доступа, смена ключа, сверка | ID системы, результат операции | ключ и хеш не журналируются |
 
 Операционные требования:
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, RefObject } from 'react';
+import { ScimDialog } from './ScimDialog';
 import {
   clearRuntimeLogs,
   createLinuxCredentialProfile,
@@ -198,6 +199,10 @@ const TYPE_FIELDS: Record<string, ConfigField[]> = {
       help: 'Optional operator-facing version hint.',
     },
     {
+      name: 'roleId',
+      label: 'SCIM user role ID',
+    },
+    {
       name: 'enableGroupId',
       label: 'Enable group ID',
       help: 'Optional group used by user.enable and user.unlock. Default is 7.',
@@ -342,12 +347,35 @@ const TYPE_FIELDS: Record<string, ConfigField[]> = {
     {
       name: 'managedLoginPrefix',
       label: 'Managed login prefix',
-      help: 'Optional prefix used when building managed logins, e.g. "1393020#".',
+      help: 'Operator prefix without #. SCIM userName uses prefix#pureLogin.',
     },
     {
       name: 'timeout',
       label: 'Timeout ms',
       help: 'Optional HTTP request timeout. Default is 30000.',
+    },
+    {
+      name: 'directoryEnabled',
+      label: 'Read user directory (admusrlist)',
+      inputType: 'checkbox',
+      help: 'Required for SCIM and full sync. Online sessions do not indicate account status.',
+    },
+    {
+      name: 'userListPath',
+      label: 'Directory: relative path',
+      placeholder: '/cloud/cgi/online.cgi',
+    },
+    {
+      name: 'userListPageSize',
+      label: 'Directory: users per page',
+      placeholder: '25',
+      help: '1 to 500. Default: 25.',
+    },
+    {
+      name: 'scimDeleteEnabled',
+      label: 'Allow physical deletion via SCIM',
+      inputType: 'checkbox',
+      help: 'Also requires a delete endpoint and the user.delete permission in SCIM.',
     },
     {
       name: 'authPollAttempts',
@@ -405,18 +433,36 @@ const TYPE_FIELDS: Record<string, ConfigField[]> = {
     },
     {
       name: 'userChangePasswordPath',
-      label: 'Change password: path',
+      label: 'Reset by email: path',
       help: 'Optional. Endpoint used for user.changePassword.',
     },
     {
+      name: 'userChangePasswordContentType',
+      label: 'Reset by email: content type',
+      defaultValue: 'form',
+      options: [
+        { value: 'form', label: 'form' },
+        { value: 'json', label: 'json' },
+      ],
+    },
+    {
       name: 'userChangePasswordPayload',
-      label: 'Change password: payload template (JSON)',
+      label: 'Reset by email: payload template (JSON)',
       inputType: 'json',
     },
     {
       name: 'userBlockPath',
       label: 'Block/disable: path',
       help: 'Optional. Endpoint used for user.disable / user.lock.',
+    },
+    {
+      name: 'userBlockContentType',
+      label: 'Block: content type',
+      defaultValue: 'form',
+      options: [
+        { value: 'form', label: 'form' },
+        { value: 'json', label: 'json' },
+      ],
     },
     {
       name: 'userBlockPayload',
@@ -427,6 +473,15 @@ const TYPE_FIELDS: Record<string, ConfigField[]> = {
       name: 'userDeletePath',
       label: 'Delete: path',
       help: 'Optional. Endpoint used for user.delete.',
+    },
+    {
+      name: 'userDeleteContentType',
+      label: 'Delete: content type',
+      defaultValue: 'form',
+      options: [
+        { value: 'form', label: 'form' },
+        { value: 'json', label: 'json' },
+      ],
     },
     {
       name: 'userDeletePayload',
@@ -541,6 +596,14 @@ const TYPE_FIELDS: Record<string, ConfigField[]> = {
     },
   ],
   'mssql-login': [
+    { name: 'managedRolePrefix', label: 'SCIM database role prefix', placeholder: 'app_role_' },
+    { name: 'permissionPolicyMode', label: 'SCIM permission policy', defaultValue: 'disabled',
+      options: [
+        { value: 'disabled', label: 'disabled' },
+        { value: 'managed-allowlist', label: 'managed-allowlist' },
+        { value: 'idm-full-control', label: 'idm-full-control' },
+      ] },
+    { name: 'allowedPermissions', label: 'SCIM permissions (JSON)', inputType: 'json' },
     {
       name: 'connectionString',
       label: 'Connection string',
@@ -603,14 +666,29 @@ const TYPE_FIELDS: Record<string, ConfigField[]> = {
       placeholder: '{"encrypt":true,"trustServerCertificate":false}',
     },
   ],
-  rest: [{ name: 'baseUrl', label: 'Base URL' }],
+  rest: [
+    { name: 'baseUrl', label: 'Base URL' },
+    { name: 'scimProfile', label: 'SCIM profile (JSON)', inputType: 'json' },
+  ],
   db: [
+    { name: 'scimProfile', label: 'SCIM profile (JSON)', inputType: 'json' },
     { name: 'client', label: 'Dialect (pg | mysql2 | sqlite3 | oracledb)' },
     { name: 'connection', label: 'Connection string / Oracle connectString' },
     { name: 'username', label: 'Username (Oracle)' },
     { name: 'password', label: 'Password (Oracle)', inputType: 'password' },
   ],
   linux: [
+    { name: 'loginPrefix', label: 'Login prefix' },
+    { name: 'managedGroupPrefix', label: 'SCIM POSIX group prefix' },
+    { name: 'physicalDeleteEnabled', label: 'Physical user deletion', inputType: 'checkbox' },
+    { name: 'host', label: 'SSH host' },
+    { name: 'port', label: 'SSH port (JSON)', inputType: 'json', placeholder: '22' },
+    { name: 'hostFingerprint', label: 'SSH host fingerprint' },
+    { name: 'username', label: 'SSH user' },
+    { name: 'privateKey', label: 'SSH key', inputType: 'password' },
+    { name: 'baseUrl', label: 'Agent base URL' },
+    { name: 'apiToken', label: 'Agent token', inputType: 'password' },
+    { name: 'allowedHosts', label: 'Agent hosts (JSON)', inputType: 'json' },
     {
       name: 'provider',
       label: 'Provider',
@@ -688,11 +766,57 @@ const COMMON_GROUP_MAPPING_TYPES = new Set([
   'passwork',
 ]);
 
+function mappingEnabled(value: unknown) {
+  return value === true || (
+    typeof value === 'string' &&
+    ['true', '1', 'yes', 'on'].includes(value.trim().toLowerCase())
+  );
+}
+
+function missingLinuxMappingTarget(type: string, config: Record<string, unknown>) {
+  return (
+    type === 'linux' &&
+    mappingEnabled(config.groupMappingEnabled) &&
+    config.groupMappingTarget !== 'posix' &&
+    config.groupMappingTarget !== 'server'
+  );
+}
+
+function missingFleetMappingTarget(type: string, config: Record<string, unknown>) {
+  return missingLinuxMappingTarget(type, config) &&
+    (!config.provider || config.provider === 'ssh-sudo-fleet');
+}
+
+const MAPPING_TARGET_WARNING =
+  'Linux group mapping requires an explicit target. Select POSIX groups or Server groups.';
+
+function initialConfigValues(type: string, existing?: Record<string, string>) {
+  const values = { ...existing };
+  for (const field of TYPE_FIELDS[type] ?? []) {
+    if (!field.options || !field.defaultValue) continue;
+    if (
+      !COMMON_GROUP_MAPPING_FIELDS.has(field.name) &&
+      !CMDBUILD_DEFAULT_GROUP_FIELDS.has(field.name) &&
+      !CMDBUILD_INCOMING_GROUP_FIELDS.has(field.name) &&
+      !(type === 'linux' && field.name === 'provider')
+    ) continue;
+    const value = values[field.name]?.trim().toLowerCase();
+    values[field.name] = field.options.some((option) => option.value === value)
+      ? value
+      : field.defaultValue;
+  }
+  // An existing fleet may have interpreted the same groups in both namespaces.
+  if (existing && missingFleetMappingTarget(type, existing)) {
+    values.groupMappingTarget = '';
+  }
+  return values;
+}
+
 function newForm(type = 'zabbix'): TargetSystemForm {
   return {
     ...EMPTY_FORM,
     type,
-    configValues: {},
+    configValues: initialConfigValues(type),
     retryPolicy: { ...DEFAULT_RETRY_POLICY_FORM },
     extraConfig: {},
   };
@@ -732,7 +856,11 @@ function buildConfig(form: TargetSystemForm): BuildConfigResult {
   const cfg: Record<string, unknown> = { ...form.extraConfig };
   const errors: Record<string, string> = {};
   TYPE_FIELDS[form.type]?.forEach((field) => {
-    const value = form.configValues[field.name];
+    const value =
+      form.configValues[field.name] ??
+      (form.type === 'consultant-plus' && !form.id && field.options
+        ? field.defaultValue
+        : undefined);
     if (isSecretConfigKey(field.name) && isMaskedSecretPlaceholder(value)) {
       return;
     }
@@ -758,6 +886,12 @@ function buildConfig(form: TargetSystemForm): BuildConfigResult {
       } catch {
         errors[field.name] = 'Invalid JSON';
       }
+      return;
+    }
+    if (form.type === 'consultant-plus' && field.name === 'userListPageSize') {
+      const size = positiveInteger(value);
+      if (!size || size > 500) errors[field.name] = 'Enter an integer from 1 to 500';
+      else cfg[field.name] = size;
       return;
     }
     cfg[field.name] = value;
@@ -797,6 +931,8 @@ function buildConfig(form: TargetSystemForm): BuildConfigResult {
       if (form.type !== 'linux') {
         delete cfg['defaultGroups'];
       }
+    } else if (missingLinuxMappingTarget(form.type, cfg)) {
+      errors.groupMappingTarget = MAPPING_TARGET_WARNING;
     }
   }
 
@@ -1117,6 +1253,7 @@ export function TargetSystemsPage({
   const [formExpanded, setFormExpanded] = useState(false);
   const [message, setMessage] = useState('');
   const [logsTarget, setLogsTarget] = useState<TargetSystem | null>(null);
+  const [scimTarget, setScimTarget] = useState<TargetSystem | null>(null);
   const [logs, setLogs] = useState<RuntimeLogEvent[]>([]);
   const [logsLevel, setLogsLevel] = useState('');
   const [logsLoading, setLogsLoading] = useState(false);
@@ -1371,7 +1508,7 @@ export function TargetSystemsPage({
     const { config, errors } = buildConfig(form);
     setConfigErrors(errors);
     if (Object.keys(errors).length > 0) {
-      setMessage('Fix invalid connector config JSON before saving');
+      setMessage('Fix invalid connector settings before saving');
       return;
     }
     setSaving(true);
@@ -1384,7 +1521,6 @@ export function TargetSystemsPage({
           config,
           enabled: form.enabled,
         });
-        setMessage('Updated successfully');
       } else {
         await createTargetSystem({
           name: form.name,
@@ -1393,9 +1529,9 @@ export function TargetSystemsPage({
           config,
           enabled: form.enabled,
         });
-        setMessage('Created successfully');
       }
       resetForm();
+      setMessage(editing && form.id ? 'Updated successfully' : 'Created successfully');
       await load();
     } catch (e: unknown) {
       setMessage(`Error: ${e instanceof Error ? e.message : String(e)}`);
@@ -1447,6 +1583,14 @@ export function TargetSystemsPage({
           return;
         }
         const field = fieldByName.get(key);
+        if (
+          key === 'groupMappingEnabled' ||
+          key === 'defaultUserGroupEnabled' ||
+          key === 'incomingGroupsEnabled'
+        ) {
+          configValues[key] = mappingEnabled(value) ? 'true' : '';
+          return;
+        }
         configValues[key] =
           field?.inputType === 'checkbox'
             ? value === true || value === 'true'
@@ -1465,7 +1609,7 @@ export function TargetSystemsPage({
       name: item.name,
       type: item.type,
       label: item.label,
-      configValues,
+      configValues: initialConfigValues(item.type, configValues),
       retryPolicy: retryPolicyFromConfig(rawConfig),
       extraConfig,
       enabled: item.enabled,
@@ -1701,7 +1845,8 @@ export function TargetSystemsPage({
 
   const currentFields = TYPE_FIELDS[form.type] ?? [];
   const extraConfigEntries = Object.entries(form.extraConfig);
-  const configHasErrors = Object.keys(configErrors).length > 0;
+  const missingTarget = missingLinuxMappingTarget(form.type, form.configValues);
+  const configHasErrors = missingTarget || Object.keys(configErrors).length > 0;
   const canSaveCurrentForm = canWriteConnector(
     effectivePermissions,
     form.type,
@@ -1808,7 +1953,7 @@ export function TargetSystemsPage({
                     setForm({
                       ...form,
                       type: e.target.value,
-                      configValues: {},
+                      configValues: initialConfigValues(e.target.value),
                       extraConfig: {},
                     });
                   }}
@@ -1849,7 +1994,9 @@ export function TargetSystemsPage({
                 const body = (
                   <div className="form-grid">
                     {section.fields.map((field) => {
-                      const error = configErrors[field.name];
+                      const error = field.name === 'groupMappingTarget' && missingTarget
+                        ? MAPPING_TARGET_WARNING
+                        : configErrors[field.name];
                       const fieldId = `config-${field.name}`;
                       const errorId = `${fieldId}-error`;
                       const descriptionId = `${fieldId}-help`;
@@ -1896,13 +2043,21 @@ export function TargetSystemsPage({
                               {...commonProps}
                               value={
                                 form.configValues[field.name] ??
-                                field.defaultValue ??
+                                (editing &&
+                                form.type === 'consultant-plus' &&
+                                field.name.endsWith('ContentType')
+                                  ? 'json'
+                                  : field.defaultValue) ??
                                 ''
                               }
                               onChange={(e) =>
                                 setConfigValue(field.name, e.target.value)
                               }
                             >
+                              {field.name === 'groupMappingTarget' &&
+                                form.configValues.groupMappingTarget === '' && (
+                                  <option value="" disabled>Select target</option>
+                                )}
                               {field.options.map((option) => (
                                 <option key={option.value} value={option.value}>
                                   {option.label}
@@ -1949,7 +2104,7 @@ export function TargetSystemsPage({
                             </span>
                           )}
                           {error && (
-                            <span className="error-text" id={errorId}>
+                            <span className="error-text" id={errorId} role="alert">
                               {error}
                             </span>
                           )}
@@ -2127,7 +2282,12 @@ export function TargetSystemsPage({
             return (
               <tr key={item.id}>
                 <td className="mono">{item.name}</td>
-                <td>{item.type}</td>
+                <td>
+                  {item.type}
+                  {missingFleetMappingTarget(item.type, item.config) && (
+                    <div className="error-text">Group mapping target required</div>
+                  )}
+                </td>
                 <td>{item.label}</td>
                 <td>
                   <span
@@ -2169,6 +2329,9 @@ export function TargetSystemsPage({
                           on
                         </span>
                       )}
+                    </button>
+                    <button className="button small" onClick={() => setScimTarget(item)}>
+                      SCIM
                     </button>
                     {item.type === 'linux' && (
                       <button
@@ -2213,6 +2376,17 @@ export function TargetSystemsPage({
         </tbody>
       </table>
 
+      {scimTarget && (
+        <ScimDialog
+          key={scimTarget.id}
+          target={scimTarget}
+          canWrite={
+            authEnabled && permissionsReady &&
+            canWriteConnector(effectivePermissions, scimTarget.type)
+          }
+          close={() => setScimTarget(null)}
+        />
+      )}
       {linuxFleetTarget && (
         <section className="panel linux-fleet-panel">
           <div className="section-title-row">

@@ -21,23 +21,26 @@ apiClient.interceptors.request.use((config) => {
   return config;
 });
 
+export class ApiError extends Error {
+  readonly status?: number;
+
+  constructor(message: string, status?: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
 apiClient.interceptors.response.use(
   (response) => response,
   (error: unknown) => {
-    const message = formatAxiosError(error);
-    return Promise.reject(message ? new Error(message) : error);
+    if (!axios.isAxiosError(error)) return Promise.reject(error);
+    const status = error.response?.status;
+    const message = extractResponseMessage(error.response?.data) ?? error.message;
+    return Promise.reject(
+      new ApiError(status ? `${status}: ${message}` : message, status),
+    );
   },
 );
-
-function formatAxiosError(error: unknown): string | null {
-  if (!axios.isAxiosError(error)) {
-    return null;
-  }
-
-  const status = error.response?.status;
-  const message = extractResponseMessage(error.response?.data) ?? error.message;
-  return status ? `${status}: ${message}` : message;
-}
 
 function extractResponseMessage(data: unknown): string | null {
   if (typeof data === 'string' && data.trim()) {
@@ -299,6 +302,50 @@ export interface TargetSystem {
   enabled: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+interface ScimRevisions {
+  revision: number;
+  directoryRevision: number;
+}
+
+export interface ScimSettings extends ScimRevisions {
+  baseUrl: string | null;
+  username: string;
+  enabled: boolean;
+  readOnly: boolean;
+  writable: boolean;
+  allowed: string[];
+  capabilities: { operation: string; available: boolean; reason: string; status: string }[];
+  blocked: string;
+  groups: boolean;
+  fleet: boolean;
+  scope: string;
+  scopes: {id: string; code: string; enabled: boolean}[];
+  pending: string | null;
+  hasKey: boolean;
+}
+
+export function scimAccess(id: string, scope = '') {
+  const params = scope ? { scope } : {};
+  const path = '/admin/target-systems/' + encodeURIComponent(id) + '/scim';
+  return {
+    get: async () => (await apiClient.get<ScimSettings>(path, { params })).data,
+    save: async ({ enabled, readOnly, allowed, revision, directoryRevision }: ScimSettings) =>
+      (await apiClient.patch<ScimSettings>(
+        path,
+        { enabled, readOnly, allowed: readOnly ? [] : allowed, revision, directoryRevision },
+        { params },
+      )).data,
+    reconcile: async (pending: string) =>
+      (await apiClient.post<ScimSettings>(path + '/reconcile', { pending }, { params })).data,
+    rotate: async ({ revision, directoryRevision }: ScimRevisions) =>
+      (await apiClient.post<ScimRevisions & { password: string }>(
+        path + '/rotate',
+        { revision, directoryRevision },
+        { params },
+      )).data,
+  };
 }
 
 export async function fetchTargetSystems(params?: {

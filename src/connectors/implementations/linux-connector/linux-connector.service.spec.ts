@@ -319,45 +319,45 @@ describe('LinuxConnectorService', () => {
     });
   });
 
-  it('fans out Linux fleet user operations to selected server group hosts', async () => {
-    process.env.LINUX_TEST_KEY = 'key';
+  function mockFleet(codes: string[], config: Record<string, unknown> = {}) {
+    configService.get.mockReturnValue('key');
     prisma.targetSystem.findUnique.mockResolvedValue({
       id: 'ts-linux',
       type: 'linux',
     });
-    prisma.linuxServerGroup.findMany.mockResolvedValue([
-      {
-        code: 'linux-app',
-        hosts: [
-          {
-            host: {
-              id: 'host-1',
-              name: 'app-1',
-              host: 'app-1.local',
-              port: 22,
-              hostFingerprint: 'SHA256:test-fingerprint',
-              enabled: true,
-              credentialProfile: {
-                username: 'idm',
-                mode: 'env',
-                privateKeyRef: 'env:LINUX_TEST_KEY',
-                passwordRef: null,
-                enabled: true,
-              },
-            },
-          },
-        ],
+    const host = {
+      id: 'host-1',
+      targetSystemId: 'ts-linux',
+      name: 'app-1',
+      host: 'app-1.local',
+      port: 22,
+      hostFingerprint: 'SHA256:test-fingerprint',
+      enabled: true,
+      credentialProfile: {
+        username: 'idm',
+        mode: 'env',
+        privateKeyRef: 'env:LINUX_TEST_KEY',
+        enabled: true,
       },
-    ]);
+    };
+    const groups = codes.map((code) => ({ code, hosts: [{ host }] }));
+    prisma.linuxServerGroup.findMany.mockResolvedValue(groups);
+    prisma.linuxServerGroup.findFirst.mockResolvedValue(groups[0]);
+    return {
+      provider: 'ssh-sudo-fleet' as const,
+      sudoMode: 'passwordless' as const,
+      ...config,
+    };
+  }
+
+  it('fans out Linux fleet user operations to selected server group hosts', async () => {
+    const config = mockFleet(['linux-app']);
 
     const result = await service.execute({
       operation: 'user.create',
       targetSystem: 'linux-prod',
       payload: {
-        config: {
-          provider: 'ssh-sudo-fleet',
-          sudoMode: 'passwordless',
-        },
+        config,
         data: {
           login: 'ivanov',
           password: 'secret-password',
@@ -374,4 +374,222 @@ describe('LinuxConnectorService', () => {
       'sudo chpasswd',
     ]);
   });
+
+  it('merges mapped POSIX groups with explicit and default groups only once', async () => {
+    const config = mockFleet(['linux-app'], {
+      groupMappingEnabled: true,
+      groupMappingMode: 'code',
+      groupMappingTarget: 'posix',
+      defaultGroups: ['users', 'ops'],
+    });
+    const result = await service.execute({
+      operation: 'user.create',
+      targetSystem: 'linux-prod',
+      payload: {
+        config,
+        data: {
+          login: 'ivanov',
+          password: 'secret-password',
+          serverGroups: ['linux-app'],
+          posixGroups: [' ops ', 'staff'],
+          groups: [{ code: 'dev' }, { code: 'staff' }, { code: 'dev' }],
+        },
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(prisma.linuxServerGroup.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          targetSystemId: 'ts-linux',
+          enabled: true,
+          code: { in: ['linux-app'] },
+        },
+      }),
+    );
+    expect(sshCommands).toEqual([
+      "sudo useradd -m -d '/home/ivanov' -s '/bin/bash' -G 'users,ops,staff,dev' 'ivanov'",
+      'sudo chpasswd',
+    ]);
+  });
+
+  it('keeps mapped POSIX groups when posixGroups is absent on update', async () => {
+    const config = mockFleet(['linux-app'], {
+      groupMappingEnabled: true,
+      groupMappingTarget: 'posix',
+    });
+    const result = await service.execute({
+      operation: 'user.update',
+      targetSystem: 'linux-prod',
+      payload: {
+        config,
+        params: { serverGroups: ['linux-app'] },
+        data: { login: 'ivanov', groups: [{ name: 'ops' }] },
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(sshCommands).toEqual(["sudo usermod -G 'ops' 'ivanov'"]);
+  });
+
+  it('never uses POSIX groups for host selection', async () => {
+    const config = mockFleet(['ops'], {
+      groupMappingEnabled: true,
+      groupMappingTarget: 'posix',
+    });
+    const result = await service.execute({
+      operation: 'user.update',
+      targetSystem: 'linux-prod',
+      payload: {
+        config,
+        data: { login: 'ivanov', groups: ['ops'], posixGroups: ['staff'] },
+      },
+    });
+
+    expect(result.error).toContain('Missing Linux serverGroups');
+    expect(prisma.targetSystem.findUnique).not.toHaveBeenCalled();
+    expect(Client).not.toHaveBeenCalled();
+  });
+
+  it('merges server selectors without adding them to POSIX groups or repeating hosts', async () => {
+    const config = mockFleet(['linux-app', 'linux-db'], {
+      groupMappingEnabled: true,
+      groupMappingMode: 'code',
+      groupMappingTarget: 'server',
+      defaultGroups: ['users'],
+    });
+    const result = await service.execute({
+      operation: 'user.update',
+      targetSystem: 'linux-prod',
+      payload: {
+        config,
+        params: { groupIds: ['linux-app'] },
+        data: {
+          login: 'ivanov',
+          serverGroups: [' linux-app '],
+          posixGroups: ['ops', 'users'],
+          groups: [{ code: 'linux-db' }, { code: 'linux-app' }],
+        },
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(prisma.linuxServerGroup.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          targetSystemId: 'ts-linux',
+          enabled: true,
+          code: { in: ['linux-app', 'linux-db'] },
+        },
+      }),
+    );
+    expect(sshCommands).toEqual(["sudo usermod -G 'users,ops' 'ivanov'"]);
+  });
+
+  it.each([
+    'user.create',
+    'user.update',
+    'user.delete',
+    'user.disable',
+    'user.lock',
+    'user.enable',
+    'user.unlock',
+    'user.changePassword',
+  ])(
+    'rejects ambiguous fleet mapping before %s side effects',
+    async (operation) => {
+      const config = mockFleet(['linux-app'], { groupMappingEnabled: 'true' });
+      const result = await service.execute({
+        operation,
+        targetSystem: 'linux-prod',
+        payload: {
+          config,
+          data: {
+            login: 'ivanov',
+            serverGroups: ['linux-app'],
+            password: 'secret-password',
+          },
+        },
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toContain('groupMappingTarget');
+      expect(prisma.targetSystem.findUnique).not.toHaveBeenCalled();
+      expect(prisma.linuxServerGroup.findMany).not.toHaveBeenCalled();
+      expect(configService.get).not.toHaveBeenCalled();
+      expect(pamClient.getValue).not.toHaveBeenCalled();
+      expect(Client).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([null, '', ' ', 'both'])(
+    'rejects invalid fleet write target %p',
+    async (groupMappingTarget) => {
+      const config = mockFleet(['linux-app'], {
+        groupMappingEnabled: true,
+        groupMappingTarget,
+      });
+      const result = await service.execute({
+        operation: 'user.update',
+        targetSystem: 'linux-prod',
+        payload: {
+          config,
+          data: { login: 'ivanov', serverGroups: ['linux-app'] },
+        },
+      });
+
+      expect(result.error).toContain('groupMappingTarget');
+      expect(prisma.targetSystem.findUnique).not.toHaveBeenCalled();
+      expect(Client).not.toHaveBeenCalled();
+    },
+  );
+
+  it('checks the fleet write target before resolving scoped directory hosts', async () => {
+    const config = mockFleet(['linux-app'], { groupMappingEnabled: true });
+    await expect(
+      service.directoryHosts(config, 'ts-linux', 'scope', true),
+    ).rejects.toThrow('groupMappingTarget');
+    expect(prisma.linuxServerGroup.findFirst).not.toHaveBeenCalled();
+    await expect(
+      service.directoryHosts(config, 'ts-linux', 'scope', false),
+    ).resolves.toMatchObject([{ host: 'app-1.local' }]);
+    expect(prisma.linuxServerGroup.findFirst).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not validate POSIX membership on a fleet read', async () => {
+    const config = mockFleet(['linux-app'], {
+      groupMappingEnabled: true,
+      groupMappingTarget: 'posix',
+    });
+    const result = await service.execute({
+      operation: 'user.search',
+      targetSystem: 'linux-prod',
+      payload: { config, data: { serverGroups: ['linux-app'], groups: [{}] } },
+    });
+
+    expect(result.success).toBe(true);
+    expect(sshCommands).toEqual(['getent passwd']);
+  });
+
+  it.each(['user.get', 'user.resolve', 'user.search'])(
+    'preserves server selection without a mapping target for %s',
+    async (operation) => {
+      const config = mockFleet(['linux-app'], { groupMappingEnabled: true });
+      const result = await service.execute({
+        operation,
+        targetSystem: 'linux-prod',
+        payload: {
+          config,
+          data: { login: 'ivanov', groups: [{ name: 'linux-app' }] },
+        },
+      });
+
+      expect(result.success).toBe(true);
+      expect(sshCommands).toEqual([
+        operation === 'user.search'
+          ? 'getent passwd'
+          : "getent passwd 'ivanov'",
+      ]);
+    },
+  );
 });

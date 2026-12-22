@@ -1,3 +1,4 @@
+import { ProvisioningService } from './provisioning.service';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConnectorRegistry } from '../connectors/connector.registry';
 import { RetryService } from './retry/retry.service';
@@ -128,7 +129,7 @@ export class ProcessingService {
     const retryPolicy = await this.retryPolicy.forTarget(dto.targetSystem);
     const result = await this.retry.execute(
       () =>
-        connector.execute({
+        ProvisioningService.execute(connector, {
           operation: dto.operation,
           targetSystem: dto.targetSystem,
           payload: dto.payload,
@@ -159,35 +160,7 @@ export class ProcessingService {
     }
 
     try {
-      // Prefer native getSchema/sync if available, otherwise fall back to execute.
-      if (dto.operation === 'schema.get' && connector.getSchema) {
-        const result = await connector.getSchema({
-          operation: dto.operation,
-          targetSystem: dto.targetSystem,
-          payload: dto.payload,
-        });
-        this.metrics.recordEvent('success', dto.targetSystem);
-        return result;
-      }
-
-      if (
-        (dto.operation === 'sync.full' ||
-          dto.operation === 'sync.incremental') &&
-        connector.sync
-      ) {
-        const result = await connector.sync(
-          {
-            operation: dto.operation,
-            targetSystem: dto.targetSystem,
-            payload: dto.payload,
-          },
-          dto.operation === 'sync.incremental' ? 'incremental' : 'full',
-        );
-        this.metrics.recordEvent('success', dto.targetSystem);
-        return result;
-      }
-
-      const result = await connector.execute({
+      const result = await ProvisioningService.execute(connector, {
         operation: dto.operation,
         targetSystem: dto.targetSystem,
         payload: dto.payload,

@@ -1,3 +1,12 @@
+import { DiagnosticLoggerService } from '../../../diagnostics/diagnostic-logger.service';
+import {
+  consultantDirectoryError,
+  managedPrefix,
+  parseDirectoryPage,
+  pureLoginOf,
+  userListPath,
+  type ConsultantUser,
+} from './consultant-plus-directory';
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { HttpService } from '@nestjs/axios';
 import { lastValueFrom } from 'rxjs';
@@ -31,6 +40,11 @@ export interface ConsultantPlusConfig {
   authPollAttempts?: number;
   protectedOperatorLogin?: string;
   managedLoginPrefix?: string;
+  directoryEnabled?: boolean;
+  userListPageSize?: number;
+  userListPath?: string;
+  scimDeleteEnabled?: boolean;
+  diagnosticTargetSystem?: string;
   userCreatePath?: string;
   userCreateMethod?: string;
   userCreateContentType?: 'json' | 'form';
@@ -94,20 +108,52 @@ interface ConsultantPlusSession {
 type CookieJar = Map<string, string>;
 type ConsultantPlusContentType = 'json' | 'form';
 
-const CONSULTANT_CONFIGURED_WRITE_OPERATIONS = [
-  'user.create',
-  'user.update',
-  'user.delete',
-  'user.disable',
-  'user.lock',
-  'user.changePassword',
-] as const;
+class DirectoryFailure extends Error {}
+const DIRECTORY_READS = [
+  'user.get',
+  'user.resolve',
+  'user.search',
+  'sync.full',
+];
+
+const WRITE_ENDPOINTS = {
+  'user.create': 'userCreate',
+  'user.update': 'userUpdate',
+  'user.delete': 'userDelete',
+  'user.disable': 'userBlock',
+  'user.lock': 'userBlock',
+  'user.changePassword': 'userChangePassword',
+} as const;
+
+interface PreparedWrite {
+  operation: string;
+  config: ConsultantPlusConfig;
+  values: Record<string, unknown>;
+  contentType: ConsultantPlusContentType;
+  request: AxiosRequestConfig;
+}
+
+const IDENTITY_KEYS = [
+  'managedLogin',
+  'username',
+  'login',
+  'id',
+  'userId',
+  'pureLogin',
+  'loginName',
+];
 
 const CONSULTANT_PARTIAL_OPERATIONS: Record<string, string> = {
+  ...Object.fromEntries(
+    DIRECTORY_READS.map((key) => [
+      key,
+      'Requires directoryEnabled and a configured operator.',
+    ]),
+  ),
   'schema.get':
-    'Returns locally documented login/session surface, not a ConsultantPlus user-management API schema.',
+    'Local schema: directory reads are opt-in; account status unavailable.',
   'system.test':
-    'Checks login.consultant.ru reachability and optional operator login only.',
+    'Checks operator login and, when enabled, directory pagination.',
   'user.create':
     'Executes only an explicitly configured create endpoint discovered outside the connector.',
   'user.update':
@@ -123,16 +169,15 @@ const CONSULTANT_PARTIAL_OPERATIONS: Record<string, string> = {
 };
 
 const CONSULTANT_UNSUPPORTED_REASON =
-  'ConsultantPlus user-management surface is limited to explicitly configured create/update/password-reset/block/delete cloud admin endpoints; read/search/enable/unlock/group/sync operations remain unsupported.';
+  'ConsultantPlus has no confirmed enable/unlock, group or incremental sync operations.';
 
 const CONSULTANT_UNSUPPORTED_OPERATIONS: Record<string, string> =
   Object.fromEntries(
     AVANPOST_OPERATION_VALUES.filter(
       (operation) =>
-        !['schema.get', 'system.test'].includes(operation) &&
-        !CONSULTANT_CONFIGURED_WRITE_OPERATIONS.includes(
-          operation as (typeof CONSULTANT_CONFIGURED_WRITE_OPERATIONS)[number],
-        ),
+        !['schema.get', 'system.test', ...DIRECTORY_READS].includes(
+          operation,
+        ) && !Object.hasOwn(WRITE_ENDPOINTS, operation),
     ).map((operation) => [operation, CONSULTANT_UNSUPPORTED_REASON]),
   );
 
@@ -144,6 +189,8 @@ const DEFAULT_CONSULTANT_ALLOWED_HOSTS = [
 ];
 const PASSWORD_FIELD_KEYS = new Set(['password', 'pwd', 'newValue']);
 const PASSWORD_FIELD_PATTERN = /^(password|pwd|newValue)$/i;
+const PROTECTED_OPERATOR_ERROR =
+  'Refusing to operate on protected ConsultantPlus operator login';
 
 @Injectable()
 export class ConsultantPlusConnectorService implements Connector {
@@ -153,6 +200,7 @@ export class ConsultantPlusConnectorService implements Connector {
   constructor(
     private readonly httpService: HttpService,
     @Optional() private readonly tlsOptions?: TlsOptionsFactory,
+    @Optional() private readonly diagnostics?: DiagnosticLoggerService,
   ) {}
 
   getCapabilities(): ConnectorCapabilities {
@@ -174,9 +222,9 @@ export class ConsultantPlusConnectorService implements Connector {
       readOperations: [...READ_OPERATIONS],
       writeOperations: [...WRITE_OPERATIONS],
       capabilities: {
-        supportsRead: false,
+        supportsRead: true,
         supportsWrite: true,
-        supportsSync: false,
+        supportsSync: true,
         supportsIncrementalSync: false,
         supportsSchema: true,
       },
@@ -185,28 +233,34 @@ export class ConsultantPlusConnectorService implements Connector {
     };
   }
 
-  async execute(payload: ConnectorPayload): Promise<ConnectorResult> {
-    const rawConfig = payload.payload['config'] as
-      | ConsultantPlusConfig
-      | undefined;
-    const config = rawConfig ? this.resolveConfig(rawConfig) : undefined;
-    if (!config?.baseUrl) {
-      return {
-        success: false,
-        error: 'Missing ConsultantPlus config (baseUrl)',
-      };
-    }
+  private payloadConfig(
+    payload: ConnectorPayload,
+  ): ConsultantPlusConfig | string {
+    const raw = payload.payload.config as ConsultantPlusConfig | undefined;
+    if (!raw?.baseUrl) return 'Missing ConsultantPlus config (baseUrl)';
+    const config = this.resolveConfig(raw);
+    return this.validateConfig(config) ?? config;
+  }
 
-    const configError = this.validateConfig(config);
-    if (configError) {
-      return { success: false, error: configError };
-    }
+  public validateWrite(payload: ConnectorPayload): string | undefined {
+    const config = this.payloadConfig(payload);
+    if (typeof config === 'string') return config;
+    const prepared = this.prepareWrite(payload, config);
+    return typeof prepared === 'string' ? prepared : undefined;
+  }
+
+  async execute(payload: ConnectorPayload): Promise<ConnectorResult> {
+    const config = this.payloadConfig(payload);
+    if (typeof config === 'string') return { success: false, error: config };
 
     if (payload.operation === 'schema.get') {
       return { success: true, data: this.localSchema() };
     }
 
+    if (DIRECTORY_READS.includes(payload.operation))
+      return this.readUsers(payload, config);
     if (payload.operation === 'system.test') {
+      config.diagnosticTargetSystem = payload.targetSystem;
       const result = await this.testConnection(
         config as unknown as Record<string, unknown>,
       );
@@ -215,36 +269,15 @@ export class ConsultantPlusConnectorService implements Connector {
         : { success: false, error: result.message };
     }
 
-    if (payload.operation === 'user.create') {
-      return this.createUser(payload, config);
-    }
-
-    if (payload.operation === 'user.update') {
-      return this.updateUser(payload, config);
-    }
-
-    if (payload.operation === 'user.changePassword') {
-      return this.changePassword(payload, config);
-    }
-
-    if (payload.operation === 'user.delete') {
-      return this.deleteUser(payload, config);
-    }
-
-    if (
-      payload.operation === 'user.disable' ||
-      payload.operation === 'user.lock'
-    ) {
-      return this.blockUser(payload, config);
-    }
-
-    const unsupportedReason =
-      CONSULTANT_UNSUPPORTED_OPERATIONS[payload.operation] ??
-      CONSULTANT_UNSUPPORTED_REASON;
-    return {
-      success: false,
-      error: `Unsupported ConsultantPlus operation: ${payload.operation}. ${unsupportedReason}`,
-    };
+    const prepared = this.prepareWrite(payload, config);
+    if (typeof prepared === 'string')
+      return { success: false, error: prepared };
+    const result = await this.callConfiguredEndpoint(prepared);
+    if (payload.operation === 'user.create')
+      return this.withEmailPasswordDelivery(result, prepared.values, 'create');
+    if (payload.operation === 'user.changePassword')
+      return this.withEmailPasswordDelivery(result, prepared.values, 'reset');
+    return result;
   }
 
   async testConnection(
@@ -260,6 +293,17 @@ export class ConsultantPlusConnectorService implements Connector {
     }
 
     try {
+      if (cfg.directoryEnabled === true) {
+        const { users, pages } = await this.directory(
+          cfg,
+          cfg.diagnosticTargetSystem ?? this.name,
+          'system.test',
+        );
+        return {
+          success: true,
+          message: `ConsultantPlus authenticated. Directory verified: ${users.length} users, ${pages} page(s). Account status unavailable.`,
+        };
+      }
       const session = await this.authenticate(cfg);
       if (!session.csrf) {
         return {
@@ -317,241 +361,291 @@ export class ConsultantPlusConnectorService implements Connector {
     return Promise.resolve({ success: true, data: this.localSchema() });
   }
 
-  sync(): Promise<ConnectorResult> {
-    return Promise.resolve({
-      success: false,
-      error: `Unsupported ConsultantPlus operation: sync.full. ${CONSULTANT_UNSUPPORTED_REASON}`,
+  sync(payload: ConnectorPayload, mode: string): Promise<ConnectorResult> {
+    return this.execute({
+      ...payload,
+      operation: mode === 'full' ? 'sync.full' : 'sync.incremental',
     });
   }
 
-  private async createUser(
+  private async readUsers(
     payload: ConnectorPayload,
     config: ConsultantPlusConfig,
   ): Promise<ConnectorResult> {
-    if (!config.userCreatePath) {
+    const { operation, targetSystem } = payload;
+    const data = this.recordPayload(payload, 'data');
+    const params = this.recordPayload(payload, 'params');
+    const input = { ...data, ...params };
+    const id = this.stringValue(
+      input.managedLogin ??
+        input.id ??
+        input.userId ??
+        input.username ??
+        input.login ??
+        input.filter,
+    );
+    const lookup = operation === 'user.get' || operation === 'user.resolve';
+    if (lookup && (!id || !pureLoginOf(id, config)))
       return {
         success: false,
-        error: 'Missing ConsultantPlus config (userCreatePath)',
+        error: 'Expected a managedLogin in this directory',
       };
-    }
-
-    const data = this.recordPayload(payload, 'data');
-    const values = this.userValues(data, config);
-    const validationError = this.validateManagedUserOperation(
-      'user.create',
-      values,
-      config,
-      data,
+    // A single username/login can be a partial search filter.
+    const aliases = [data, params].flatMap((source) =>
+      IDENTITY_KEYS.filter((key) => source[key] !== undefined),
     );
-    if (validationError) {
-      return { success: false, error: validationError };
+    if (lookup || aliases.length > 1) {
+      const error = this.identityError(config, data, params);
+      if (error) return { success: false, error };
     }
-
-    const passwordlessValues = this.withoutPasswordValues(values);
-    const result = await this.callConfiguredUserEndpoint({
-      operation: 'user.create',
-      config,
-      path: config.userCreatePath,
-      missingPathName: 'userCreatePath',
-      method: config.userCreateMethod ?? 'POST',
-      contentType: config.userCreateContentType ?? 'json',
-      payloadTemplate: config.userCreatePayload,
-      fallbackBody: this.defaultCreatePayload(passwordlessValues),
-      values: passwordlessValues,
-    });
-    return this.withEmailPasswordDelivery(result, passwordlessValues, 'create');
-  }
-
-  private async updateUser(
-    payload: ConnectorPayload,
-    config: ConsultantPlusConfig,
-  ): Promise<ConnectorResult> {
-    const data = this.recordPayload(payload, 'data');
-    const params = this.recordPayload(payload, 'params');
-    const values = this.userValues({ ...params, ...data }, config);
-    const validationError = this.validateManagedUserOperation(
-      'user.update',
-      values,
-      config,
-      params,
-      data,
-    );
-    if (validationError) {
-      return { success: false, error: validationError };
-    }
-    const passwordlessValues = this.withoutPasswordValues(values);
-
-    return this.callConfiguredUserEndpoint({
-      operation: 'user.update',
-      config,
-      path: config.userUpdatePath,
-      missingPathName: 'userUpdatePath',
-      method: config.userUpdateMethod ?? 'POST',
-      contentType: config.userUpdateContentType ?? 'json',
-      payloadTemplate: config.userUpdatePayload,
-      fallbackBody: this.defaultManagedCloudUserPayload(passwordlessValues),
-      values: passwordlessValues,
-    });
-  }
-
-  private async changePassword(
-    payload: ConnectorPayload,
-    config: ConsultantPlusConfig,
-  ): Promise<ConnectorResult> {
-    const data = this.recordPayload(payload, 'data');
-    const params = this.recordPayload(payload, 'params');
-    const values = this.userValues({ ...params, ...data }, config);
-    const validationError = this.validateManagedUserOperation(
-      'user.changePassword',
-      values,
-      config,
-      params,
-      data,
-    );
-    if (validationError) {
-      return { success: false, error: validationError };
-    }
-    const passwordlessValues = this.withoutPasswordValues(values);
-
-    const result = await this.callConfiguredUserEndpoint({
-      operation: 'user.changePassword',
-      config,
-      path: config.userChangePasswordPath,
-      missingPathName: 'userChangePasswordPath',
-      method: config.userChangePasswordMethod ?? 'POST',
-      contentType: config.userChangePasswordContentType ?? 'json',
-      payloadTemplate: config.userChangePasswordPayload,
-      fallbackBody: this.defaultManagedCloudUserPayload(passwordlessValues),
-      values: passwordlessValues,
-    });
-    return this.withEmailPasswordDelivery(result, passwordlessValues, 'reset');
-  }
-
-  private async blockUser(
-    payload: ConnectorPayload,
-    config: ConsultantPlusConfig,
-  ): Promise<ConnectorResult> {
-    const data = this.recordPayload(payload, 'data');
-    const params = this.recordPayload(payload, 'params');
-    const values = this.userValues({ ...params, ...data }, config);
-    const validationError = this.validateManagedUserOperation(
-      payload.operation,
-      values,
-      config,
-      params,
-      data,
-    );
-    if (validationError) {
-      return { success: false, error: validationError };
-    }
-    const passwordlessValues = this.withoutPasswordValues(values);
-
-    return this.callConfiguredUserEndpoint({
-      operation: payload.operation,
-      config,
-      path: config.userBlockPath,
-      missingPathName: 'userBlockPath',
-      method: config.userBlockMethod ?? 'POST',
-      contentType: config.userBlockContentType ?? 'json',
-      payloadTemplate: config.userBlockPayload,
-      fallbackBody: this.defaultManagedCloudUserPayload(passwordlessValues),
-      values: passwordlessValues,
-    });
-  }
-
-  private async deleteUser(
-    payload: ConnectorPayload,
-    config: ConsultantPlusConfig,
-  ): Promise<ConnectorResult> {
-    const data = this.recordPayload(payload, 'data');
-    const params = this.recordPayload(payload, 'params');
-    const values = this.userValues({ ...params, ...data }, config);
-    const validationError = this.validateManagedUserOperation(
-      'user.delete',
-      values,
-      config,
-      params,
-      data,
-    );
-    if (validationError) {
-      return { success: false, error: validationError };
-    }
-    const passwordlessValues = this.withoutPasswordValues(values);
-
-    return this.callConfiguredUserEndpoint({
-      operation: 'user.delete',
-      config,
-      path: config.userDeletePath,
-      missingPathName: 'userDeletePath',
-      method: config.userDeleteMethod ?? 'POST',
-      contentType: config.userDeleteContentType ?? 'json',
-      payloadTemplate: config.userDeletePayload,
-      fallbackBody: this.defaultDeletePayload(passwordlessValues),
-      values: passwordlessValues,
-    });
-  }
-
-  private async callConfiguredUserEndpoint(options: {
-    operation: string;
-    config: ConsultantPlusConfig;
-    path: string | undefined;
-    missingPathName: string;
-    method: string;
-    contentType: ConsultantPlusContentType;
-    payloadTemplate: Record<string, unknown> | undefined;
-    fallbackBody: Record<string, unknown>;
-    values: Record<string, unknown>;
-  }): Promise<ConnectorResult> {
-    if (!options.path) {
+    const limit = Number(input.limit ?? 500);
+    const offset = Number(input.offset ?? 0);
+    if (
+      operation === 'user.search' &&
+      (!Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        !Number.isSafeInteger(limit) ||
+        limit < 1 ||
+        limit > 500)
+    )
       return {
         success: false,
-        error: `Missing ConsultantPlus config (${options.missingPathName})`,
+        error: 'Invalid ConsultantPlus search pagination',
       };
-    }
-    if (this.templateReferencesPassword(options.payloadTemplate)) {
+    try {
+      const { users } = await this.directory(config, targetSystem, operation);
+      if (lookup)
+        return {
+          success: true,
+          data: users.find((u) => u.managedLogin === id) ?? null,
+        };
+      if (operation === 'sync.full')
+        return { success: true, data: { mode: 'full', users, groups: [] } };
+      // Filter the validated snapshot. existingusers can describe the entire tenant.
+      const filter = this.stringValue(
+        input.filter ?? input.username ?? input.login,
+      )?.toLowerCase();
+      const matches = filter
+        ? users.filter((u) => u.managedLogin.toLowerCase().includes(filter))
+        : users;
+      return { success: true, data: matches.slice(offset, offset + limit) };
+    } catch (error) {
       return {
         success: false,
         error:
-          'ConsultantPlus does not accept caller-provided password fields; password is generated and delivered by email',
+          error instanceof DirectoryFailure
+            ? error.message
+            : 'ConsultantPlus directory unavailable',
       };
     }
-
-    let path: string;
-    try {
-      path = this.renderPathTemplate(options.path, options.values);
-    } catch (error: unknown) {
-      return {
-        success: false,
-        error: this.sanitizeError(error, options.config),
-      };
-    }
-
-    const body = this.renderPayloadTemplate(
-      options.payloadTemplate,
-      options.values,
-      options.fallbackBody,
-    );
-
-    return this.callConfiguredEndpoint({
-      operation: options.operation,
-      config: options.config,
-      path,
-      method: options.method,
-      contentType: options.contentType,
-      body,
-    });
   }
 
-  private async callConfiguredEndpoint(options: {
-    operation: string;
-    config: ConsultantPlusConfig;
-    path: string;
-    method: string;
-    contentType: ConsultantPlusContentType;
-    body: Record<string, unknown>;
-  }): Promise<ConnectorResult> {
-    const method = options.method.toUpperCase();
-    const requestBody = this.requestBody(options.body, options.contentType);
+  private async directory(
+    config: ConsultantPlusConfig,
+    targetSystem: string,
+    operation: string,
+  ) {
+    const settingsError = consultantDirectoryError(config);
+    if (settingsError) throw new DirectoryFailure(settingsError);
+    const started = Date.now();
+    const size = config.userListPageSize ?? 25;
+    const fields = { targetSystem, operation };
+    const url = this.apiUrl(config, config.userListPath ?? userListPath);
+    this.diagnostics?.verbose('consultant.directory.request', {
+      ...fields,
+      method: 'GET',
+      pageSize: size,
+    });
+    let pages = 0;
+    let stage = 'authentication';
+    try {
+      // Only a rejected read can renew a session; never retry a write. Discard partial snapshots.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        stage = 'authentication';
+        const session = await this.authenticate(config);
+        if (!session.authenticated)
+          throw new DirectoryFailure('ConsultantPlus authentication required');
+        const users: ConsultantUser[] = [];
+        const seen = new Set<string>();
+        let total: number | undefined;
+        pages = 0;
+        for (let page = 1; page <= 2000; page++) {
+          stage = 'request';
+          const res = await lastValueFrom(
+            this.httpService.request<string>({
+              url,
+              method: 'GET',
+              responseType: 'text',
+              maxRedirects: 0,
+              maxContentLength: 4 * 1024 * 1024,
+              params: {
+                req: 'admin',
+                op: 'admusrlist',
+                pgsize: size,
+                pgnum: page,
+                srtfld: '',
+                srtdir: '',
+                filter: '',
+                rnd: Math.random().toString(36).slice(2),
+              },
+              headers: {
+                Accept: 'application/xml, text/xml',
+                Cookie: session.cookies,
+                'X-CSRF-Token': session.csrf,
+                'X-Requested-With': 'XMLHttpRequest',
+              },
+              timeout: config.timeout ?? 15000,
+              validateStatus: () => true,
+              ...this.axiosTlsConfig(config),
+            }),
+          );
+          if (attempt === 0 && (res.status === 401 || res.status === 403))
+            break;
+          if (res.status !== 200)
+            throw new DirectoryFailure(
+              'ConsultantPlus directory HTTP ' + res.status,
+            );
+          stage = 'XML or pagination';
+          const part = parseDirectoryPage(res.data, config, users.length, size);
+          if (total !== undefined && part.total !== total)
+            throw new DirectoryFailure(
+              'ConsultantPlus directory changed during scan',
+            );
+          total = part.total;
+          for (const user of part.users) {
+            const key = user.managedLogin.toLowerCase();
+            if (seen.has(key))
+              throw new DirectoryFailure(
+                'Duplicate ConsultantPlus directory entry',
+              );
+            seen.add(key);
+            users.push(user);
+          }
+          pages = page;
+          this.diagnostics?.verbose('consultant.directory.page', {
+            ...fields,
+            status: res.status,
+            page,
+            recordCount: part.users.length,
+            totalResults: total,
+          });
+          if (users.length === total) {
+            this.diagnostics?.basic('consultant.directory.completed', {
+              ...fields,
+              pages,
+              recordCount: users.length,
+              durationMs: Date.now() - started,
+            });
+            return { users, pages };
+          }
+          if (page === 2000)
+            throw new DirectoryFailure('ConsultantPlus page limit exceeded');
+        }
+      }
+      throw new DirectoryFailure('ConsultantPlus directory session expired');
+    } catch (error) {
+      this.diagnostics?.basic('consultant.directory.failure', {
+        ...fields,
+        pages,
+        errorCode: stage,
+        durationMs: Date.now() - started,
+      });
+      if (error instanceof DirectoryFailure) throw error;
+      throw new DirectoryFailure('ConsultantPlus directory failed: ' + stage);
+    }
+  }
+
+  private prepareWrite(
+    payload: ConnectorPayload,
+    config: ConsultantPlusConfig,
+  ): PreparedWrite | string {
+    const { operation } = payload;
+    if (!Object.hasOwn(WRITE_ENDPOINTS, operation)) {
+      const reason =
+        CONSULTANT_UNSUPPORTED_OPERATIONS[operation] ??
+        CONSULTANT_UNSUPPORTED_REASON;
+      return `Unsupported ConsultantPlus operation: ${operation}. ${reason}`;
+    }
+
+    const endpoint = WRITE_ENDPOINTS[operation as keyof typeof WRITE_ENDPOINTS];
+    const path = config[`${endpoint}Path`];
+    if (operation === 'user.create' && !path)
+      return 'Missing ConsultantPlus config (userCreatePath)';
+
+    const params = this.recordPayload(payload, 'params');
+    const data = this.recordPayload(payload, 'data');
+    const values = this.userValues({ ...params, ...data }, config);
+    const validationError = this.validateManagedUserOperation(
+      operation,
+      values,
+      config,
+      params,
+      data,
+    );
+    if (validationError) return validationError;
+    if (!path) return `Missing ConsultantPlus config (${endpoint}Path)`;
+    if (!config.login || !config.password)
+      return 'Missing ConsultantPlus config (login or password)';
+
+    const template = config[`${endpoint}Payload`];
+    if (
+      template !== undefined &&
+      (!template || typeof template !== 'object' || Array.isArray(template))
+    )
+      return 'Invalid ConsultantPlus payload template';
+    if (this.templateReferencesPassword(template))
+      return 'ConsultantPlus does not accept caller-provided password fields; password is generated and delivered by email';
+
+    const safeValues = this.withoutPasswordValues(values);
+    const fallback =
+      operation === 'user.create'
+        ? this.defaultCreatePayload(safeValues)
+        : operation === 'user.delete'
+          ? this.defaultDeletePayload(safeValues)
+          : this.defaultManagedCloudUserPayload(safeValues);
+    try {
+      const url = this.apiUrl(
+        config,
+        this.renderPathTemplate(path, safeValues),
+      );
+      const method = (config[`${endpoint}Method`] ?? 'POST').toUpperCase();
+      const contentType = config[`${endpoint}ContentType`] ?? 'json';
+      const body = this.renderPayloadTemplate(template, safeValues, fallback);
+      if (template) {
+        // The CGI block/delete forms use "logins" for the single target.
+        const targets =
+          body.logins === undefined ? [body] : [body, { login: body.logins }];
+        if (
+          targets.some((target) =>
+            this.touchesProtectedOperator(target, config),
+          )
+        )
+          return PROTECTED_OPERATOR_ERROR;
+        const conflict = this.identityError(config, safeValues, ...targets);
+        if (conflict) return conflict;
+      }
+      return {
+        operation,
+        config,
+        values: safeValues,
+        contentType,
+        request: {
+          url,
+          method,
+          data:
+            method === 'GET' ? undefined : this.requestBody(body, contentType),
+          params: method === 'GET' ? body : undefined,
+          ...this.axiosTlsConfig(config),
+        },
+      };
+    } catch (error: unknown) {
+      return this.sanitizeError(error, config);
+    }
+  }
+
+  private async callConfiguredEndpoint(
+    options: PreparedWrite,
+  ): Promise<ConnectorResult> {
     try {
       const session = await this.authenticate(options.config);
       if (!session.authenticated) {
@@ -563,10 +657,8 @@ export class ConsultantPlusConnectorService implements Connector {
 
       const response = await lastValueFrom(
         this.httpService.request<unknown>({
-          url: this.apiUrl(options.config, options.path),
-          method,
-          data: method === 'GET' ? undefined : requestBody,
-          params: method === 'GET' ? options.body : undefined,
+          ...options.request,
+          maxRedirects: 0,
           headers: {
             Accept:
               'application/json, text/xml, application/xml, text/plain, */*',
@@ -577,7 +669,6 @@ export class ConsultantPlusConnectorService implements Connector {
           },
           timeout: options.config.timeout ?? 15000,
           validateStatus: () => true,
-          ...this.axiosTlsConfig(options.config),
         }),
       );
 
@@ -585,10 +676,7 @@ export class ConsultantPlusConnectorService implements Connector {
         if (this.responseHasApplicationError(response.data)) {
           return {
             success: false,
-            error: `ConsultantPlus ${options.operation} failed with application error: ${this.sanitizeError(
-              response.data,
-              options.config,
-            )}`,
+            error: `ConsultantPlus ${options.operation} failed with application error`,
           };
         }
         return {
@@ -601,7 +689,7 @@ export class ConsultantPlusConnectorService implements Connector {
 
       return {
         success: false,
-        error: `ConsultantPlus ${options.operation} failed with HTTP ${response.status}: ${this.sanitizeError(response.data, options.config)}`,
+        error: `ConsultantPlus ${options.operation} failed with HTTP ${response.status}`,
       };
     } catch (error: unknown) {
       return {
@@ -678,6 +766,7 @@ export class ConsultantPlusConnectorService implements Connector {
     return lastValueFrom(
       this.httpService.request<string>({
         url: this.url(config, '/'),
+        maxRedirects: 0,
         method: 'GET',
         responseType: 'text',
         timeout: config.timeout ?? 15000,
@@ -701,6 +790,7 @@ export class ConsultantPlusConnectorService implements Connector {
     const response = await lastValueFrom(
       this.httpService.request<ConsultantPlusAuthStatus>({
         url: this.url(config, '/login/'),
+        maxRedirects: 0,
         method: 'POST',
         data: form,
         headers: {
@@ -763,7 +853,7 @@ export class ConsultantPlusConnectorService implements Connector {
         method: 'GET',
         headers: { Cookie: this.cookieHeaderFromJar(jar) },
         timeout: config.timeout ?? 15000,
-        validateStatus: (status) => status < 400,
+        maxRedirects: 0,
         ...this.axiosTlsConfig(config),
       }),
     );
@@ -849,6 +939,12 @@ export class ConsultantPlusConnectorService implements Connector {
               multiValued: false,
             },
             {
+              name: 'fio',
+              type: 'string',
+              required: false,
+              multiValued: false,
+            },
+            {
               name: 'pureLogin',
               type: 'string',
               required: false,
@@ -869,7 +965,7 @@ export class ConsultantPlusConnectorService implements Connector {
         'Create uses pureLogin; update/password-reset and block/delete use managedLogin in the <operator>#<pureLogin> format for the checked tenant.',
         'ConsultantPlus generates user passwords and delivers them by email; idmMw does not know or store managed-user passwords.',
         'Observed public surface is login/session oriented: CSRF-protected async login, auth polling, user-info and agreement check.',
-        'Read/search/enable/unlock/group/sync operations are intentionally unsupported.',
+        'Enable directoryEnabled for user.get, user.resolve, user.search and sync.full. Use managedLogin, not email, as the identifier. Account status and unlock are unavailable.',
         'Do not automate browser DOM flows as a production idmMw connector without a separate design decision.',
       ],
       observedEndpoints: [
@@ -902,7 +998,7 @@ export class ConsultantPlusConnectorService implements Connector {
           method: 'GET',
           path: 'https://cloud.consultant.ru/cloud/cgi/online.cgi?req=admin&op=admusrlist',
           purpose:
-            'Authenticated cloud admin user list used for manual verification only',
+            'Opt-in paginated directory for read, full sync and SCIM verification',
         },
         {
           method: 'POST',
@@ -949,15 +1045,58 @@ export class ConsultantPlusConnectorService implements Connector {
       return 'ConsultantPlus does not accept caller-provided password fields; password is generated and delivered by email';
     }
 
-    if (this.touchesProtectedOperator(values, config)) {
-      return `Refusing to operate on protected ConsultantPlus operator login ${this.protectedOperatorLogin(config)}`;
+    if (
+      [values, ...rawPayloads].some((raw) =>
+        this.touchesProtectedOperator(raw, config),
+      )
+    ) {
+      return PROTECTED_OPERATOR_ERROR;
     }
 
+    const conflict = this.identityError(config, ...rawPayloads);
+    if (conflict) return conflict;
+    const managed = this.stringValue(values.managedLogin);
+    if (managed && pureLoginOf(managed, config) !== values.pureLogin)
+      return 'Invalid ConsultantPlus managed login';
     const missing = this.missingRequiredValues(operation, values);
     if (missing.length > 0) {
       return `Missing ConsultantPlus ${operation} value(s): ${missing.join(
         ', ',
       )}`;
+    }
+    return undefined;
+  }
+
+  // Compare both sources before field precedence can hide a different target.
+  private identityError(
+    config: ConsultantPlusConfig,
+    ...sources: Record<string, unknown>[]
+  ): string | undefined {
+    const prefix = managedPrefix(config) + '#';
+    let expected: string | undefined;
+    for (const source of sources) {
+      for (const key of IDENTITY_KEYS) {
+        const value = source[key];
+        if (value === undefined) continue;
+        if (typeof value !== 'string' || !value)
+          return 'Invalid ConsultantPlus managed login';
+
+        let managed: string;
+        if (key === 'managedLogin' || value.includes('#')) {
+          if (key === 'pureLogin' || key === 'loginName')
+            return 'Invalid ConsultantPlus managed login';
+          managed = value;
+        } else {
+          const alias = key === 'username' || key === 'login';
+          managed =
+            prefix + (alias ? (this.emailLocalPart(value) ?? value) : value);
+        }
+        const pure = pureLoginOf(managed, config);
+        if (!pure) return 'Invalid ConsultantPlus managed login';
+        if (expected !== undefined && expected !== pure)
+          return 'Inconsistent ConsultantPlus managed login';
+        expected = pure;
+      }
     }
     return undefined;
   }
@@ -1010,22 +1149,16 @@ export class ConsultantPlusConnectorService implements Connector {
   ): boolean {
     const protectedLogin = this.protectedOperatorLogin(config);
     return this.protectedTargetCandidates(values).some(
-      (value) => value === protectedLogin,
+      (value) =>
+        value === protectedLogin ||
+        value === config.login ||
+        value === '1393020',
     );
   }
 
   private protectedTargetCandidates(values: Record<string, unknown>): string[] {
     const candidates = new Set<string>();
-    for (const key of [
-      'login',
-      'username',
-      'id',
-      'userId',
-      'email',
-      'pureLogin',
-      'loginName',
-      'managedLogin',
-    ]) {
+    for (const key of IDENTITY_KEYS) {
       const value = this.stringValue(values[key]);
       if (!value) {
         continue;
@@ -1059,6 +1192,12 @@ export class ConsultantPlusConnectorService implements Connector {
   }
 
   private validateConfig(config: ConsultantPlusConfig): string | undefined {
+    if (
+      config.allowedHosts !== undefined &&
+      (!Array.isArray(config.allowedHosts) ||
+        config.allowedHosts.some((host) => typeof host !== 'string'))
+    )
+      return 'Invalid ConsultantPlus allowedHosts';
     const baseUrlError = this.validateConfiguredUrl(config, config.baseUrl);
     if (baseUrlError) {
       return baseUrlError;
@@ -1203,10 +1342,19 @@ export class ConsultantPlusConnectorService implements Connector {
     const username =
       this.stringValue(data['username']) ??
       this.stringValue(data['login']) ??
+      this.stringValue(data['managedLogin']) ??
+      this.stringValue(data['id']) ??
+      this.stringValue(data['userId']) ??
+      this.stringValue(data['pureLogin']) ??
+      this.stringValue(data['loginName']) ??
       email;
+    const suppliedLogin =
+      this.stringValue(data['managedLogin']) ??
+      (username?.includes('#') ? username : undefined);
     const pureLogin =
       this.stringValue(data['pureLogin']) ??
       this.stringValue(data['loginName']) ??
+      (suppliedLogin ? pureLoginOf(suppliedLogin, config) : undefined) ??
       this.emailLocalPart(username ?? email) ??
       username;
     const login = this.stringValue(data['login']) ?? username;
@@ -1225,12 +1373,11 @@ export class ConsultantPlusConnectorService implements Connector {
       this.stringValue(data['fullName']) ??
       [firstName, middleName, lastName].filter(Boolean).join(' ');
     const managedLoginPrefix =
-      config.managedLoginPrefix ??
-      config.login ??
+      (managedPrefix(config) || undefined) ??
       config.protectedOperatorLogin ??
       this.protectedOperatorLogin(config);
     const managedLogin =
-      this.stringValue(data['managedLogin']) ??
+      suppliedLogin ??
       (pureLogin ? `${managedLoginPrefix}#${pureLogin}` : undefined);
     const rnd =
       this.stringValue(data['rnd']) ?? Math.random().toString(36).slice(2);
@@ -1361,12 +1508,17 @@ export class ConsultantPlusConnectorService implements Connector {
     values: Record<string, unknown>,
   ): unknown {
     if (typeof value === 'string') {
+      const parameter = (key: string) => {
+        if (!Object.hasOwn(values, key) || values[key] === undefined)
+          throw new Error(`Missing ConsultantPlus payload parameter: ${key}`);
+        return values[key];
+      };
       const exact = value.match(/^\$\{([A-Za-z0-9_.-]+)\}$/);
       if (exact) {
-        return values[exact[1]];
+        return parameter(exact[1]);
       }
       return value.replace(/\$\{([A-Za-z0-9_.-]+)\}/g, (_, key: string) =>
-        this.scalarString(values[key]),
+        this.scalarString(parameter(key)),
       );
     }
     if (Array.isArray(value)) {
@@ -1392,7 +1544,12 @@ export class ConsultantPlusConnectorService implements Connector {
       /\{([A-Za-z0-9_.-]+)\}/g,
       (_, key: string) => {
         const value = values[key];
-        if (value === undefined || value === null || value === '') {
+        if (
+          !Object.hasOwn(values, key) ||
+          value === undefined ||
+          value === null ||
+          value === ''
+        ) {
           missing.add(key);
           return '';
         }
@@ -1477,7 +1634,7 @@ export class ConsultantPlusConnectorService implements Connector {
       return false;
     }
     if (typeof value === 'string') {
-      return /<\s*(err|errdata|error)\b|wrong_account_data|authStatus["']?\s*:\s*["']?fault|\bfault\b/i.test(
+      return /<\s*(err|errdata|error|html|form)\b|wrong_account_data|authStatus["']?\s*:\s*["']?fault|\bfault\b/i.test(
         value,
       );
     }
@@ -1486,7 +1643,11 @@ export class ConsultantPlusConnectorService implements Connector {
     }
     if (typeof value === 'object') {
       const record = value as Record<string, unknown>;
-      if (record['authStatus'] === 'fault' || record['status'] === 'fault') {
+      if (
+        record['success'] === false ||
+        record['authStatus'] === 'fault' ||
+        record['status'] === 'fault'
+      ) {
         return true;
       }
       if (record['error'] && record['success'] !== true) {

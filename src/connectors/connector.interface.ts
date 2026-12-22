@@ -37,6 +37,8 @@ export interface ConnectorCapabilities {
 
 export interface Connector {
   readonly name: string;
+  // Pure local preflight, before SCIM persists a potentially uncertain write.
+  validateWrite?(payload: ConnectorPayload): string | undefined;
   execute(payload: ConnectorPayload): Promise<ConnectorResult>;
   testConnection(
     config: Record<string, unknown>,

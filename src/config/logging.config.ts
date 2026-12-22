@@ -145,6 +145,14 @@ export function createPinoHttpConfig(): Options | [Options, DestinationStream] {
   const cfg = runtimeLoggingConfig();
   const options: Options = {
     level: cfg.pinoLevel,
+    serializers: {
+      req(req: { url?: string; method?: string; id?: unknown }) {
+        // Filters contain login names; omit headers, query strings and path parameters.
+        return /^\/scim(?:\/|$)/i.test(req.url ?? '')
+          ? { id: req.id, method: req.method, url: '/scim' }
+          : req;
+      },
+    },
     base: {
       service: 'idmMw',
     },

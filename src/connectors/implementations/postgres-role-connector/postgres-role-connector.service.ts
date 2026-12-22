@@ -161,6 +161,43 @@ export class PostgresRoleConnectorService implements Connector {
     }
   }
 
+  // Use the immutable role OID, not the mutable login, for directory identity.
+  async directoryUsers(config: PostgresRoleConfig, groups = false) {
+    if (!config.connectionString || !config.rolePrefix?.trim()) {
+      throw new Error('SCIM requires a PostgreSQL rolePrefix');
+    }
+    const pool = this.createPool(config);
+    try {
+      if (groups) {
+        if (!config.managedRolePrefix)
+          throw new Error('Missing managedRolePrefix');
+        return (
+          await pool.query<{ _id: string; name: string }>(
+            "SELECT oid::text AS _id, rolname AS name FROM pg_roles WHERE starts_with(rolname::text,$1) AND NOT rolcanlogin AND NOT rolsuper AND NOT starts_with(rolname::text,'pg_') ORDER BY oid",
+            [config.managedRolePrefix],
+          )
+        ).rows;
+      }
+      const result = await pool.query<{
+        _id: string;
+        username: string;
+        active: boolean;
+      }>(
+        `SELECT u.oid::text AS _id,u.rolname AS username,u.rolcanlogin AS active,
+          COALESCE((SELECT json_agg(json_build_object('_id',g.oid::text) ORDER BY g.oid)
+          FROM pg_auth_members m JOIN pg_roles g ON m.roleid=g.oid
+          WHERE m.member=u.oid AND NOT g.rolcanlogin AND NOT g.rolsuper
+          AND NOT starts_with(g.rolname::text,'pg_') AND starts_with(g.rolname::text,$2)), '[]'::json) AS "userGroups"
+          FROM pg_roles u WHERE starts_with(u.rolname::text,$1) AND NOT u.rolsuper
+          AND NOT starts_with(u.rolname::text,'pg_') ORDER BY u.oid`,
+        [config.rolePrefix, config.managedRolePrefix || null],
+      );
+      return result.rows;
+    } finally {
+      await pool.end();
+    }
+  }
+
   getSchema(): Promise<ConnectorResult> {
     return Promise.resolve({
       success: true,

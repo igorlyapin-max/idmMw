@@ -312,6 +312,26 @@ export class ZabbixConnectorService implements Connector {
     }
   }
 
+  async directory(config: ZabbixConfig, groups: boolean) {
+    const auth = await this.resolveAuth(config);
+    return groups
+      ? this.call(
+          config,
+          'usergroup.get',
+          { output: ['usrgrpid', 'name', 'users_status'] },
+          auth,
+        )
+      : this.call(
+          config,
+          'user.get',
+          {
+            output: ['userid', 'username', 'name'],
+            selectUsrgrps: ['usrgrpid', 'users_status'],
+          },
+          auth,
+        );
+  }
+
   private async getGroupUsers(
     config: ZabbixConfig,
     groupId: string,

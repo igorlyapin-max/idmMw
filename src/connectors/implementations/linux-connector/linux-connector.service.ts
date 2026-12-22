@@ -5,6 +5,7 @@ import { lastValueFrom } from 'rxjs';
 import { Client, ConnectConfig } from 'ssh2';
 import type { AxiosRequestConfig } from 'axios';
 import { PrismaService } from '../../../database/prisma.service';
+import { isReadOperation } from '../../../inbound/webhooks/avanpost-operation.enum';
 import { IndeedPamAapmClient } from '../../../secrets/indeed-pam-aapm.client';
 import {
   Connector,
@@ -333,25 +334,123 @@ export class LinuxConnectorService implements Connector {
     return this.fleetGroupToIdm(group);
   }
 
+  // Bind SCIM to the inventory UUID, never to a caller supplied code or hostname.
+  async directoryHosts(
+    config: LinuxConnectorConfig,
+    targetSystemId: string,
+    scope: string,
+    write: boolean,
+  ) {
+    if (config.provider !== 'ssh-sudo-fleet') return [config];
+    if (write && groupMappingSettings(config).enabled) {
+      this.groupMappingTarget(config);
+    }
+    const group = await this.prisma.linuxServerGroup.findFirst({
+      where: { id: scope, targetSystemId, enabled: true },
+      include: {
+        hosts: {
+          include: {
+            host: {
+              include: {
+                credentialProfile: true,
+                groups: { include: { group: true } },
+              },
+            },
+          },
+        },
+      },
+    });
+    const hosts =
+      group?.hosts.map((x) => x.host).filter((h) => h.enabled) ?? [];
+    if (
+      !hosts.length ||
+      hosts.some(
+        (h) =>
+          h.targetSystemId !== targetSystemId ||
+          (write &&
+            h.groups.some((g) => g.groupId !== scope && g.group.enabled)),
+      )
+    )
+      throw new Error('Empty or overlapping Linux fleet');
+    return Promise.all(hosts.map((h) => this.hostSshConfig(config, h)));
+  }
+
+  async directorySsh(
+    config: LinuxConnectorConfig,
+    prefix: string,
+    groupPrefix: string,
+  ) {
+    const passwd = await this.execSsh(config, 'getent passwd');
+    const statuses = new Map(
+      (await this.execSsh(config, 'sudo -n passwd -S -a'))
+        .trim()
+        .split('\n')
+        .map((line) => {
+          const [login, status] = line.split(/\s+/);
+          return [login, status];
+        }),
+    );
+    const groups = groupPrefix
+      ? (await this.execSsh(config, 'getent group'))
+          .split('\n')
+          .map((l) => l.split(':'))
+          .filter(
+            ([name, , gid]) => name.startsWith(groupPrefix) && Number(gid) > 0,
+          )
+          .map(([name, , gid, members]) => ({
+            _id: gid,
+            name,
+            members: members.split(','),
+          }))
+      : [];
+    const users = passwd
+      .split('\n')
+      .map((l) => l.split(':'))
+      .filter(([name, , uid]) => name.startsWith(prefix) && Number(uid) > 0)
+      .map(([username, , uid]) => {
+        const status = statuses.get(username);
+        if (!status || !['P', 'L', 'NP'].includes(status))
+          throw new Error('Linux account status unavailable');
+        return {
+          _id: uid,
+          username,
+          active: status === 'P',
+          userGroups: groups
+            .filter((g) => g.members.includes(username))
+            .map((g) => ({ _id: g._id })),
+        };
+      });
+    return { users, groups };
+  }
+
+  async directoryMember(
+    config: LinuxConnectorConfig,
+    user: string,
+    group: string,
+    add: boolean,
+  ) {
+    if (![user, group].every((x) => /^[a-z_][a-z0-9_-]{0,31}$/i.test(x)))
+      throw new Error('Invalid POSIX name');
+    await this.execSsh(
+      config,
+      `sudo -n gpasswd ${add ? '-a' : '-d'} ${this.arg(user)} ${this.arg(group)}`,
+    );
+  }
+
   private async executeFleetUserOperation(
     payload: ConnectorPayload,
     config: LinuxConnectorConfig,
   ): Promise<unknown> {
-    const hosts = await this.resolveFleetHosts(payload);
+    const { serverGroups, posixGroups } = this.fleetGroups(payload, config);
+    const hosts = await this.resolveFleetHosts(
+      payload.targetSystem,
+      serverGroups,
+    );
     const results = [];
     for (const host of hosts) {
       const hostConfig = await this.hostSshConfig(config, host);
       try {
-        const data = await this.executeSsh(
-          {
-            ...payload,
-            payload: {
-              ...payload.payload,
-              data: this.withPosixGroups(payload.payload['data']),
-            },
-          },
-          hostConfig,
-        );
+        const data = await this.executeSsh(payload, hostConfig, posixGroups);
         results.push({ host: host.name, status: 'succeeded', data });
       } catch (error: unknown) {
         results.push({
@@ -381,28 +480,49 @@ export class LinuxConnectorService implements Connector {
     return summary;
   }
 
-  private async resolveFleetHosts(payload: ConnectorPayload) {
-    const targetSystem = await this.fleetTargetSystem(payload.targetSystem);
-    const targetConfig = this.configRecord(targetSystem.config);
+  private fleetGroups(payload: ConnectorPayload, config: LinuxConnectorConfig) {
     const data = (payload.payload['data'] ?? {}) as LinuxUserData;
     const params = (payload.payload['params'] ?? {}) as Record<string, unknown>;
-    const mapping = groupMappingSettings(targetConfig);
-    const mappedServerGroups =
-      mapping.enabled &&
-      this.groupMappingTarget(targetConfig, 'server') === 'server'
-        ? groupRefValues(data.groups, mapping.mode, 'groups').map(String)
+    // Use the same decoded registry config for host selection and POSIX membership.
+    const mapping = groupMappingSettings(config);
+    const target = mapping.enabled
+      ? this.groupMappingTarget(
+          config,
+          isReadOperation(payload.operation) ? 'server' : undefined,
+        )
+      : undefined;
+    const writesMembership =
+      payload.operation === 'user.create' ||
+      payload.operation === 'user.update';
+    const mappedGroups =
+      target === 'server' || (target === 'posix' && writesMembership)
+        ? groupRefValues(data.groups, mapping.mode).map(String)
         : [];
-    const legacyGroups = mapping.enabled ? [] : [data.groups, params['groups']];
-    const groupCodes = this.stringArray(
+    const serverGroups = this.stringArray(
       data.serverGroups,
       params['serverGroups'],
       params['groupIds'],
-      ...legacyGroups,
-      mappedServerGroups,
+      ...(mapping.enabled ? [] : [data.groups, params['groups']]),
+      target === 'server' ? mappedGroups : [],
     );
-    if (groupCodes.length === 0) {
+    if (serverGroups.length === 0) {
       throw new Error('Missing Linux serverGroups for fleet operation');
     }
+    const posixGroups = writesMembership
+      ? this.mergePosixGroups(
+          config,
+          data,
+          target === 'posix' ? mappedGroups : [],
+        )
+      : [];
+    return { serverGroups, posixGroups };
+  }
+
+  private async resolveFleetHosts(
+    targetSystemName: string,
+    groupCodes: string[],
+  ) {
+    const targetSystem = await this.fleetTargetSystem(targetSystemName);
     const groups = await this.prisma.linuxServerGroup.findMany({
       where: {
         targetSystemId: targetSystem.id,
@@ -417,7 +537,7 @@ export class LinuxConnectorService implements Connector {
         },
       },
     });
-    if (groups.length !== [...new Set(groupCodes)].length) {
+    if (groups.length !== groupCodes.length) {
       throw new Error('One or more Linux server groups were not found');
     }
     const hosts = new Map<string, LinuxFleetHost>();
@@ -437,7 +557,7 @@ export class LinuxConnectorService implements Connector {
   private async fleetTargetSystem(targetSystemName: string) {
     const targetSystem = await this.prisma.targetSystem.findUnique({
       where: { name: targetSystemName },
-      select: { id: true, type: true, config: true },
+      select: { id: true, type: true },
     });
     if (!targetSystem || targetSystem.type !== 'linux') {
       throw new Error('Linux fleet target system not found');
@@ -500,19 +620,6 @@ export class LinuxConnectorService implements Connector {
       return this.pamClient.getValue(refId);
     }
     throw new Error('Unsupported Linux credential mode');
-  }
-
-  private withPosixGroups(value: unknown): Record<string, unknown> {
-    const data =
-      value !== null && typeof value === 'object' && !Array.isArray(value)
-        ? { ...(value as Record<string, unknown>) }
-        : {};
-    if (data['posixGroups'] !== undefined) {
-      data['groups'] = data['posixGroups'];
-    } else {
-      data['groups'] = [];
-    }
-    return data;
   }
 
   private async executeRemoteAgent(
@@ -609,6 +716,7 @@ export class LinuxConnectorService implements Connector {
   private async executeSsh(
     payload: ConnectorPayload,
     config: LinuxConnectorConfig,
+    fleetPosixGroups?: string[],
   ): Promise<unknown> {
     const data = (payload.payload['data'] ?? {}) as LinuxUserData;
     const params = (payload.payload['params'] ?? {}) as Record<string, unknown>;
@@ -623,7 +731,12 @@ export class LinuxConnectorService implements Connector {
         const createLogin = this.login(data, params, config);
         await this.execSsh(
           config,
-          this.userAddCommand(config, createLogin, data),
+          this.userAddCommand(
+            config,
+            createLogin,
+            data,
+            fleetPosixGroups ?? this.sshPosixGroups(config, data),
+          ),
         );
         await this.execSshWithInput(
           config,
@@ -636,7 +749,11 @@ export class LinuxConnectorService implements Connector {
         const updateLogin = this.login(data, params, config);
         await this.execSsh(
           config,
-          this.userModifyCommand(config, updateLogin, data),
+          this.userModifyCommand(
+            updateLogin,
+            data,
+            fleetPosixGroups ?? this.sshPosixGroups(config, data),
+          ),
         );
         return { login: updateLogin, updated: true };
       }
@@ -710,13 +827,13 @@ export class LinuxConnectorService implements Connector {
     config: LinuxConnectorConfig,
     login: string,
     data: LinuxUserData,
+    groups: string[],
   ): string {
     const shell =
       this.firstString(data.shell) ?? config.defaultShell ?? '/bin/bash';
     const home =
       this.firstString(data.homeDirectory) ??
       `${config.defaultHomeBase ?? '/home'}/${login}`;
-    const groups = this.groups(config, data);
     return [
       'sudo useradd',
       '-m',
@@ -730,16 +847,15 @@ export class LinuxConnectorService implements Connector {
   }
 
   private userModifyCommand(
-    config: LinuxConnectorConfig,
     login: string,
     data: LinuxUserData,
+    groups: string[],
   ): string {
     const parts = ['sudo usermod'];
     const shell = this.firstString(data.shell);
     if (shell) {
       parts.push(`-s ${this.arg(shell)}`);
     }
-    const groups = this.groups(config, data);
     if (groups.length) {
       parts.push(`-G ${this.arg(groups.join(','))}`);
     }
@@ -912,58 +1028,63 @@ export class LinuxConnectorService implements Connector {
     return value ?? '';
   }
 
-  private groups(config: LinuxConnectorConfig, data: LinuxUserData): string[] {
+  private sshPosixGroups(
+    config: LinuxConnectorConfig,
+    data: LinuxUserData,
+  ): string[] {
     const mapping = groupMappingSettings(config);
     const mappedGroups =
       mapping.enabled && this.groupMappingTarget(config, 'posix') === 'posix'
         ? groupRefValues(data.groups, mapping.mode, 'groups').map(String)
         : [];
-    const payloadGroups = this.stringArray(
-      data.posixGroups,
-      ...(mapping.enabled ? [] : [data.groups]),
-      mappedGroups,
+    return this.mergePosixGroups(
+      config,
+      data,
+      mapping.enabled ? mappedGroups : data.groups,
     );
-    return [...(config.defaultGroups ?? []), ...payloadGroups]
-      .filter(
-        (group): group is string =>
-          typeof group === 'string' && group.trim().length > 0,
-      )
-      .map((group) => {
-        const value = group.trim();
-        if (!/^[a-z_][a-z0-9_-]{0,31}$/i.test(value)) {
-          throw new Error('Invalid Linux group');
-        }
-        return value;
-      });
+  }
+
+  private mergePosixGroups(
+    config: LinuxConnectorConfig,
+    data: LinuxUserData,
+    incoming: unknown,
+  ): string[] {
+    const groups = this.stringArray(
+      config.defaultGroups,
+      data.posixGroups,
+      incoming,
+    );
+    if (groups.some((group) => !/^[a-z_][a-z0-9_-]{0,31}$/i.test(group))) {
+      throw new Error('Invalid Linux group');
+    }
+    return groups;
   }
 
   private stringArray(...values: unknown[]): string[] {
-    const result: string[] = [];
+    const result = new Set<string>();
     for (const value of values) {
-      if (Array.isArray(value)) {
-        result.push(
-          ...value.filter(
-            (item): item is string => typeof item === 'string' && !!item.trim(),
-          ),
-        );
-      } else if (typeof value === 'string' && value.trim()) {
-        result.push(
-          ...value
-            .split(',')
-            .map((item) => item.trim())
-            .filter(Boolean),
-        );
+      const items = typeof value === 'string' ? value.split(',') : value;
+      if (!Array.isArray(items)) continue;
+      for (const item of items) {
+        if (typeof item !== 'string') continue;
+        const trimmed = item.trim();
+        if (trimmed) result.add(trimmed);
       }
     }
-    return [...new Set(result)];
+    return [...result];
   }
 
   private groupMappingTarget(
     config: { groupMappingTarget?: unknown },
-    defaultTarget: LinuxGroupMappingTarget,
+    defaultTarget?: LinuxGroupMappingTarget,
   ): LinuxGroupMappingTarget {
     const value = config.groupMappingTarget;
     if (value === undefined || value === null || value === '') {
+      if (!defaultTarget) {
+        throw new Error(
+          'Missing Linux groupMappingTarget for fleet write: expected posix or server',
+        );
+      }
       return defaultTarget;
     }
     if (value === 'posix' || value === 'server') {
@@ -972,20 +1093,6 @@ export class LinuxConnectorService implements Connector {
     throw new Error(
       'Invalid Linux groupMappingTarget: expected posix or server',
     );
-  }
-
-  private configRecord(value: unknown): LinuxConnectorConfig {
-    if (typeof value === 'string') {
-      try {
-        const parsed = JSON.parse(value) as unknown;
-        return this.configRecord(parsed);
-      } catch {
-        return {};
-      }
-    }
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
-      ? value
-      : {};
   }
 
   private positiveInt(value: unknown, fallback: number): number {

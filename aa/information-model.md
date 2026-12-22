@@ -40,15 +40,21 @@ flowchart LR
 | IF-005 | Kafka | idmMw worker | `idm.events.in`, `idm.dlq.retry` subscriptions | 9093 в prod examples | processing payload, опциональный `dlqItemId` | Kafka -> idmMw | `KAFKA_TLS_*`; опциональное payload encryption | Worker group `KAFKA_CONSUMER_GROUP_ID`. |
 | IF-006 | idmMw connector | Целевые системы | connector-specific HTTP/DB/API channel | target-specific | lifecycle operation payloads, read filters, schema/test requests | idmMw -> target; target data в ответе | per-target config credentials и TLS | REST, DB, Zabbix, CMDBuild, Passwork, ConsultantPlus и custom connectors. |
 | IF-007 | idmMw | Redis | Redis idempotency store | 6379 default | idempotency keys, locks, TTLs | idmMw -> Redis | `REDIS_PASSWORD`, `REDIS_TLS_*` | Опционально. DB-backed idempotency используется при disabled Redis. |
-| IF-008 | idmMw | idmMw DB | Prisma connection | 5432/5433/26257 или SQLite file | `TargetSystem`, `AuditLog`, `DlqItem`, `IdempotencyKey`, `EncryptionState` | idmMw -> DB; DB rows в ответе | `DATABASE_URL`; DB TLS через DSN/platform | Production использует PostgreSQL-compatible YugabyteDB или CockroachDB. |
+| IF-008 | idmMw | idmMw DB | Prisma connection | 5432/5433/26257 или SQLite file | `TargetSystem`, `ScimAccess`, `ScimResource`, `AuditLog`, `DlqItem`, `IdempotencyKey`, `EncryptionState` | idmMw -> DB; DB rows в ответе | `DATABASE_URL`; DB TLS через DSN/platform | Связи SCIM ограничены directoryRevision; revision доступа отдельна для каждого scope. Production использует PostgreSQL-compatible YugabyteDB или CockroachDB. |
 | IF-009 | Платформа/SRE | idmMw | `GET /health`, `GET /about`, `GET /ready` | 3010 | liveness, build identity, readiness зависимостей | idmMw -> вызывающий как HTTP response | `/ready` должен быть internal; TLS/gateway policy | Используется для container healthchecks и operations. |
 | IF-010 | Prometheus | idmMw | `GET /metrics` | 3010 | Prometheus metrics | idmMw -> Prometheus scrape response | HMAC guard при `METRICS_PUBLIC_ENABLED=false` | Без payloads и secrets. |
 | IF-011 | idmMw | Indeed PAM/AAPM | HTTPS secret resolution | 443 | secret references и полученные values | PAM response -> idmMw | PAM application token | Опционально; secret values здесь не документируются. |
 | IF-012 | idmMw | Log collector / sidecar / платформа | stdout/stderr и опциональный `LOG_SINK=file` | platform-specific | structured JSON events, diagnostics, errors | idmMw -> logging pipeline | redaction; collector/platform trust | `Verbose` только временно и с redaction. |
+| IF-013 | Avanpost IDM | idmMw | SCIM v2, HTTPS | 443 или TLS listener | Users, Groups, discovery, PATCH | синхронный ответ | HTTP Basic конкретного каталога | Без DLQ; UUID системы и опциональная Server Group. |
 
 ## Покрытие synchronous API
 
-HTTP-потоки IF-001, IF-002, IF-003, IF-009 и IF-010 покрыты
+В каталоге ConsultantPlus (IF-013 → IF-006) доступен только Users. Нативный
+ключ и `userName` равны полному `managedLogin`, `id` остаётся UUID каталожной
+привязки. `email` соответствует `emails[0].value`, `fio` соответствует
+`displayName`. Статус активности и членство не выводятся из полей сессии.
+
+HTTP-потоки IF-001, IF-002, IF-003, IF-009, IF-010 и IF-013 покрыты
 [openapi.yaml](openapi.yaml). In-app Swagger endpoint доступен на `/api` на
 порту `3010`.
 

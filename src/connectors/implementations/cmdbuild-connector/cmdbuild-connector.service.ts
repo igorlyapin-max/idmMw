@@ -153,6 +153,25 @@ export class CmdbuildConnectorService implements Connector {
     }
   }
 
+  // Preserve upstream pagination metadata; group.search filters a bounded subset.
+  async directoryPage(
+    config: CmdbuildConfig,
+    kind: 'Users' | 'Groups',
+    start: number,
+    limit: number,
+  ) {
+    const path = kind === 'Users' ? '/users' : '/roles';
+    return this.call(
+      config,
+      'GET',
+      this.appendQuery(path, {
+        start,
+        limit,
+        detailed: kind === 'Users' ? true : undefined,
+      }),
+    );
+  }
+
   private getApiPath(config: CmdbuildConfig): string {
     return config.apiPath ?? '/cmdbuild/services/rest/v3';
   }

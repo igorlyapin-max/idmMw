@@ -8,6 +8,7 @@
 
 ## Назначение
 
+Для штатной SCIM DLL см. [SCIM v2](#scim-v2). Для скриптов и обработчиков
 idmMw принимает события Avanpost IDM на одном endpoint:
 
 ```text
@@ -46,7 +47,334 @@ POST /webhooks/avanpost
 - [6.1.12. Обработка событий](https://docs.avanpost.ru/idm/7.8/162171315.html)
 
 IDM не должен вызывать `/admin/*`: это административный API idmMw. Для IDM
-предназначены только `/webhooks/avanpost` и read facade `/idm/*`.
+предназначены `/webhooks/avanpost`, read facade `/idm/*` и отдельный профиль SCIM.
+
+## SCIM v2
+
+Перед обновлением остановите запись и старые экземпляры idmMw, сделайте
+резервную копию БД. Запустите штатный одноразовый сервис из нового образа:
+`idmmw-db-init` для dev или `idmmw-migrate` для HA (см.
+[руководство по развёртыванию](CONTAINER_DEPLOYMENT_ADMIN_GUIDE.md)).
+Нужны таблицы SCIM и столбец `directoryRevision` у TargetSystem и ScimResource.
+Не смешивайте старые и новые процессы. После запуска проверьте /health и /ready.
+
+Административный GET `/admin/target-systems/{id}/scim` возвращает `revision`
+прав и `directoryRevision` каталога. Для Fleet используйте один и тот же
+`?scope={groupId}` на всех шагах. PATCH настроек и POST `/rotate` требуют обе
+версии из последнего ответа. При 409 перечитайте состояние, проверьте изменения
+и примените решение заново. Не повторяйте запрос автоматически. В UI смена
+Server Group с открытым паролем или изменениями требует подтверждения.
+Ключ показывается только при выпуске. При недоступности буфера обмена нажмите
+**Show password**: значение снова скроется через 15 секунд.
+
+Переименование системы сохраняет связи. Смена типа, адреса каталога, префикса
+управляемых ролей или `scimProfile` отзывает доступ и удаляет связи SCIM
+этой системы. Сначала завершите операции и сверку, затем после перенастройки
+выпустите новые ключи и выполните импорт в IDM. Для записи настроек требуется
+включённая аутентификация администратора и право изменения данного типа.
+
+Один сервис обслуживает несколько ресурсов Avanpost. Для каждого экземпляра
+создайте свой TargetSystem и свой ресурс в IDM, даже если обе системы имеют тип
+`cmdbuild`. В строке подключения укажите **Base URL**, не адрес `/Users`:
+
+| Ресурс IDM | Url |
+| --- | --- |
+| CMDB основная | `https://idmmw.example/scim/v2/2d16ebe5-c57a-4b01-9679-eb6f97d131bf/` |
+| CMDB филиала | `https://idmmw.example/scim/v2/24d9003a-f251-4cbe-bf24-2b9116df32ce/` |
+
+UUID берётся из конкретной записи, не из типа и не из имени системы. Изменение
+имени сохраняет адрес. Смена типа, `baseUrl` или `apiPath` CMDBuild, строки
+подключения или `rolePrefix` PostgreSQL сбрасывает привязки и отзывает ключ.
+После этого выпустите новый ключ и выполните полную сверку. При замене самой
+БД по неизменному адресу заведите новый TargetSystem, чтобы не переиспользовать ID.
+
+### Развёртывание и выдача доступа
+
+1. Перед обновлением сделайте резервную копию БД. Примените миграции
+   `npx prisma migrate deploy` для PostgreSQL либо
+   `npx prisma db push --schema prisma/schema.sqlite.prisma --skip-generate`
+   для SQLite. Используйте клиент Prisma и сборку для выбранного провайдера.
+2. Настройте вход администраторов (`ADMIN_AUTH_ENABLED=true`), HTTPS и
+   `SCIM_PUBLIC_ORIGIN=https://idmmw.example` без пути и параметров на всех репликах.
+   Оставьте переменную пустой для отключения. При завершении TLS на прокси
+   задайте только адреса доверенных прокси в `SCIM_TRUSTED_PROXY_CIDRS` через запятую
+   (IPv4/CIDR или точный IP). Прокси должен перезаписывать `X-Forwarded-Proto`,
+   передавать `Authorization` и путь без изменений. Не открывайте прямой HTTP-порт
+   клиентам, исключите заголовки авторизации и значения фильтров из access logs.
+3. Перезапустите сервис. В **Target Systems** в строке нужной системы нажмите
+   **SCIM**. Скопируйте **Base URL**, **User**, нажмите **Generate password**.
+   Пароль доступен только в этом диалоге до закрытия; поместите его в защищённую
+   часть строки подключения. **Rotate password** немедленно отзывает старый ключ.
+   Не используйте пароль администратора или пароль целевой системы.
+4. Включите **SCIM enabled**, оставьте **Read only**, нажмите **Save**. Для
+   управления доступом нужна роль записи данного типа. При отключении TargetSystem
+   прекращаются и чтение, и запись. Для отзыва только SCIM снимите **SCIM enabled**.
+
+### Настройка ресурса в Avanpost
+
+В `Интеграции -> Целевые системы` откройте ресурс, вкладку **Атрибуты ресурса**.
+В **Библиотека коннекторов** выберите установленную `Scim.ProvisioningConnector.dll`.
+В **Строка подключения -> Редактировать** задайте параметры по форме заказчика:
+
+| Поле | Значение |
+| --- | --- |
+| Url | Base URL из idmMw с завершающим `/` |
+| User, Password | Отдельная пара из диалога этой системы |
+| Support | `0` (Partial) |
+| UpdateMethod | `1` (PATCH, не PUT) |
+| Version | `1` означает SCIM v2, `0` означает v1 |
+| Readonly | `true` для сверки, затем `false` для разрешённой записи |
+
+На первом подключении выберите один поток синхронизации. Проверьте загрузку
+схем, УЗ, прав и пагинацию. Скриншоты подтверждают параметры формы, но не
+HTTP-контракт конкретной DLL. До разрешения записи убедитесь на тестовом ресурсе,
+что DLL использует HTTP Basic поверх HTTPS, сохраняет UUID в пути и отправляет
+поддерживаемый PATCH. Снимите **Read only**, отметьте конкретные операции в **Directory access**,
+сохраните и повторно откройте настройки. Только после этого переключите
+`Readonly=false` в IDM. Не дублируйте те же операции параллельным webhook.
+Проверьте две системы с одинаковым тестовым логином: выдача права в A и
+блокировка в B не должны менять УЗ в соседней системе.
+
+### Поддерживаемые операции и диагностика
+
+Это профиль SCIM v2, не полная реализация всех операций. Общие GET:
+`ServiceProviderConfig`, `Schemas`, `ResourceTypes`, `Users`, `Users/{id}`.
+Пагинация: `startIndex` с 1, `count` по умолчанию 100, максимум 500.
+Фильтр `eq` с двойными кавычками для `userName`, `id`, `externalId` и
+`displayName` группы. Используйте непрозрачный `externalId` без персональных
+данных: идентификаторы хранятся в таблице соответствий как строки.
+
+Параметры `attributes` и `excludedAttributes` выбирают верхнеуровневые поля,
+включая `emails.value`; одновременно их задавать нельзя. `id` и `schemas` сохраняются.
+Чтение включает поиск и получение по ID. При наличии Groups доступно чтение состава.
+POST создаёт пустую группу, членство меняется отдельным PATCH.
+
+| Тип | Users: создание / профиль / active / пароль / удаление | Groups: создание / имя / участники / удаление | Условия |
+| --- | --- | --- | --- |
+| cmdbuild | да / да / да / да / нет | да / да / да / нет | Вместо удаления УЗ явно передавайте active=false |
+| postgres-role | да / нет / да / да / флаг | да / нет / да / флаг | Роли LOGIN и NOLOGIN, членство GRANT/REVOKE |
+| mssql-login | да / нет / да / да / флаг | да / нет / да / флаг | SQL Login и одноимённый Database User; только Database Roles |
+| zabbix | да / да / да / да / да | да / да / да / да | Для создания: roleId, enableGroupId и disableGroupId. Последние две группы зарезервированы для active |
+| passwork | да / да / да / нет / да | да / да / да / да | Блокировка через block/unblock, нужны isBlocked и идентификаторы групп пользователя |
+| linux, SSH | да / нет / да / да / флаг | нет / нет / условно / нет | Только дополнительные POSIX-группы с managedGroupPrefix |
+| linux, агент или Fleet | да / нет / да / да / флаг | нет / нет / нет / нет | Для Fleet отдельный URL на Server Group |
+| rest, db | по профилю, без пароля | по профилю | Только явный scimProfile, пример ниже |
+| fake | да / да / да / нет / да | да / да / да / да | Только вне production, данные SCIM независимы от webhook |
+| consultant-plus | да / да / нет / только запрос сброса / флаг | нет | Включить directoryEnabled, настроить пути и права. Для удаления нужен scimDeleteEnabled |
+
+Матрица показывает возможности адаптера, а не факт проверки конкретной версии
+продукта или прав технической УЗ. При обновлении прежние ключи не получают
+ни одной операции записи автоматически. Новые операции нужно отмечать явно.
+Установка флага `physicalDeleteEnabled=true` или `physicalRoleDeleteEnabled=true` (для ConsultantPlus: `scimDeleteEnabled=true`)
+в настройках коннектора необходима для соответствующих пометок «флаг»:
+дополнительно разрешите `user.delete` или `group.delete` в SCIM.
+Если в вашей политике запрещено удаление, не отмечайте эти операции.
+Для `user.create` обязательный пароль SQL/Linux/Zabbix передаётся при создании;
+`user.password` отдельно разрешает смену пароля. Пароль никогда не возвращается.
+
+Для CMDBuild передавайте `userName` (до 40 символов), `displayName` (поле
+`description`), один адрес в `emails`, `active` и при необходимости `password`.
+При создании действует настройка группы по умолчанию. Для сверки прав idmMw
+запрашивает `GET /users?detailed=true`: краткий ответ не содержит `userGroups`.
+Изменяйте права через `Groups/{id}` по одному участнику за PATCH, не через
+атрибут `User.groups`. В `members.value` указывайте SCIM ID пользователя из той же системы.
+Пример тела запроса с типом `application/scim+json`:
+
+```json
+{
+  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+  "Operations": [{"op": "add", "path": "members", "value": [{"value": "d16a299c-6657-40f8-83d1-d818cbac21e4"}]}]
+}
+```
+
+Для снятия права замените `add` на `remove`. Блокировка: PATCH `Users/{id}`
+с операцией `{"op":"replace","path":"active","value":false}`. DELETE не
+подменяется блокировкой. Один PATCH меняет один атрибут или одного участника.
+PUT включается только для fake (замена профиля пользователя или группы без участников).
+Bulk, SCIM v1 и переименование SQL-ролей не поддерживаются.
+
+### SQL: пространства имён и права
+
+Укажите непересекающиеся `rolePrefix` (PostgreSQL) или `loginPrefix` (MSSQL)
+и `managedRolePrefix` для групп. Например, передавайте уже полное `userName=acct_ivan`
+и `displayName=app_readers`. PostgreSQL без префикса групп остаётся каталогом
+пользователей только для чтения. NOLOGIN с префиксом логина означает заблокированную
+УЗ, а не группу. Идентичность определяется OID; в MSSQL задайте `defaultDatabase`,
+идентичность определяется БД и SID. Не используйте общие префиксы для системных
+ролей. Даже при `rolePolicyMode=idm-full-control` SCIM не выходит за границы каталога.
+
+Выдача отдельных прав не является членством в группе. Для расширения разрешите
+`user.permissions`, выберите `permissionPolicyMode=managed-allowlist` и заполните
+`allowedPermissions` точными тройками action, permission, scope. Разрешения на
+GRANT и REVOKE независимы. Альтернатива `idm-full-control` не проверяет список.
+По умолчанию расширение выключено. Пример PATCH Users/{id} для PostgreSQL:
+
+```json
+{
+  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+  "Operations": [{
+    "op": "add",
+    "path": "urn:idmmw:params:scim:schemas:extension:database:2.0:User:permissions",
+    "value": [{"action":"GRANT","permission":"SELECT","scope":"TABLE::public.reports"}]
+  }]
+}
+```
+
+В MSSQL используйте `OBJECT::dbo.reports`. Сокращённое `schema.table` раскрывается
+до TABLE:: или OBJECT:: перед проверкой политики. Если DLL не поддерживает
+расширения, используйте членство в роли с заранее выданными правами.
+Пароль и прямые права не читаются обратно через Users: проверяйте права в БД.
+
+### Linux и Linux Fleet
+
+Задайте `loginPrefix`. Для SSH обязательны проверенный отпечаток сервера и
+права на `getent passwd`, `sudo -n passwd -S -a` плюс штатные команды управления УЗ.
+Статус соответствует блокировке пароля (P/L/NP), а не проверке входа SSH-ключом.
+Для дополнительных групп нужны `getent group` и отдельное разрешение на
+`sudo -n gpasswd -a/-d`; не выдавайте его без проверки sudoers. Агент должен
+отдавать полный массив с `uid`, `login`, `enabled` в GET /users.
+В режиме Fleet выберите Server Group в диалоге SCIM, скопируйте URL
+`/scim/v2/{targetId}~{groupId}/`, выпустите отдельный ключ. Инвентарь через
+SCIM не меняется. Для записи не допускается пересечение активных групп хостов.
+Расхождение логинов или статусов требует ручной сверки всех хостов. При частичном
+выполнении автоматического отката нет.
+
+### Профили REST и DB
+
+Пример `scimProfile` для DB с уникальными идентификаторами и именами, колонкой
+состояния boolean и уникальной парой person/team в таблице связей:
+
+```json
+{
+  "users":{"resource":"people","id":"id","name":"uname","active":"enabled","description":"label"},
+  "groups":{"resource":"teams","id":"id","name":"title"},
+  "members":{"resource":"team_links","user":"person","group":"team"},
+  "operations":["user.create","user.update","user.active","group.members"]
+}
+```
+
+Для REST задайте пути вида `/people` вместо таблиц. GET коллекции должен возвращать
+**полный** массив или `{"data":[...]}` без скрытой пагинации. POST выполняется
+на коллекции, PATCH/DELETE по пути с ID, добавление и удаление связей через
+POST/DELETE коллекции связей с парой идентификаторов. Источники, поля и разрешённые
+операции определяет администратор, не запрос IDM. Смена источника отзывает ключ.
+
+Для REST возвращайте весь каталог массивом объектов или в поле `data`.
+Допустимы `next: null` и числовые `total`/`totalResults` на верхнем уровне
+или в `meta`, равные длине массива. Неизвестная обёртка, продолжение или
+расхождение количества дают 502, а не подтверждение отсутствия объекта.
+Для Zabbix изменение членства в отключённой группе и её удаление требуют
+также `user.active`.
+
+### ConsultantPlus через SCIM
+
+Email служит контактным адресом. Не передавайте противоречивые идентификаторы
+в `login`, `managedLogin`, `username`, `pureLogin`, `id` и `userId`.
+Проверка формы команды до отправки не требует ручной сверки.
+
+1. В **Target Systems → Edit** выберите `consultant-plus`. Настройте HTTPS-адреса,
+   `loginEnv`, `passwordEnv` и префикс без `#` (по умолчанию логин оператора).
+   Включите **Read user directory (admusrlist)**, сохраните и нажмите **Test**.
+   При успехе в ответе есть число записей и страниц. Тест не создаёт УЗ.
+2. В **SCIM** выпустите отдельный ключ для этой системы, начните с **Read only**.
+   Сверьте `GET Users` и `GET Users?filter=userName%20eq%20%22operator%23test%22`.
+   `userName` равен полному `managedLogin` вида `operator#test`, не email и не
+   `pureLogin`. Кодируйте `#` как `%23` в URL. Для последующих вызовов
+   `Users/{id}` используйте возвращённый idmMw UUID, не логин.
+3. Задайте пути и шаблоны POST в формате `form` по примеру ниже. Снимите
+   **Read only**, отметьте только необходимые операции и сохраните.
+   Разрешения webhook не предоставляют права на запись через SCIM.
+
+| Разрешение SCIM | Настройка и действие |
+| --- | --- |
+| `user.create` | `userCreatePath`, `admadd`. Обязательны полный `userName` и один `emails[].value`. В CGI уходит `pureLogin`. |
+| `user.update` | `userUpdatePath`, `admupd`. PATCH одного поля: `displayName` (ФИО) или `emails`. Второе поле берётся из каталога. Логин не меняется. |
+| `user.resetPassword` | `userChangePasswordPath`, отдельная команда PATCH ниже. Нужен текущий email. |
+| `user.delete` | `userDeletePath`, `admdel` и **Allow physical deletion via SCIM** (`scimDeleteEnabled=true`). Удаление не подменяется блокировкой. |
+
+Пример `POST Users`:
+
+```json
+{
+  "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+  "userName": "operator#test",
+  "displayName": "Тестовая запись",
+  "emails": [{"value": "test@example.org"}]
+}
+```
+
+Запрос сброса `PATCH Users/{id}` (расширение idmMw, нужна поддержка клиентом):
+
+```json
+{
+  "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+  "Operations": [{
+    "op": "replace",
+    "path": "urn:idmmw:params:scim:schemas:extension:consultant-plus:2.0:User:resetPassword",
+    "value": true
+  }]
+}
+```
+
+Команда не возвращается в ресурсе. `changePassword.supported=false`: установить
+пароль через SCIM нельзя. Если для обновления и сброса настроен один и тот же
+`admupd` с одинаковым шаблоном, CGI получает одинаковые запросы при одинаковых
+данных. Повторный PATCH без изменения профиля не вызывает CGI. Права idmMw различают команды, но не гарантируют различие эффектов в
+ConsultantPlus. До проверки на своём стенде не разрешайте операции с нежелательными
+побочными эффектами. Успех означает приём запроса CGI и сверку профиля, а не
+подтверждение смены пароля или доставки письма.
+
+Не передавайте `active`: `online` и `sessions` не показывают блокировку. SCIM
+не предоставляет `user.disable`, `user.enable`, PUT и Groups. Настроенные
+`user.disable` и `user.lock` через webhook по-прежнему вызывают `admdismiss`.
+Разблокировка не подтверждена.
+
+Чтение, в том числе поиск, проверяет все страницы `admusrlist` перед выдачей
+результата. `userListPageSize` от 1 до 500 (по умолчанию 25), максимум 2000
+страниц. `existingusers` задаёт число записей, а не лимит лицензий. При HTTP 401/403
+на чтении возможен один перезапуск чтения с первой страницы. Некорректный XML,
+дубли пользователей или неполная выдача приводят к ошибке, а не к пустому списку.
+В диагностике смотрите `consultant.directory.completed`, `consultant.directory.failure`,
+`consultant.user.verification` и `consultant.user.verification.failure`; временный
+Verbose добавляет `consultant.directory.request` и `consultant.directory.page`.
+
+### Сверка и диагностика
+
+Запись синхронная, без очереди webhook и автоматического повтора DLQ. Только
+после чтения созданной УЗ возвращаются 201 и Location. При тайм-ауте, 502 или
+503 сначала выполните сверку по `userName`: запрос мог выполниться на стороне
+назначения. Повторное создание существующего логина даёт 409. Для расследования
+сопоставьте `X-Request-Id` с `eventId` события `scim.completed` в логах.
+При **Writes paused** сопоставьте идентификатор и операцию, проверьте целевую
+систему, устраните частичный результат. **Confirm reconciliation** только снимает
+блокировку записи по текущему идентификатору; не выполняет повтор или откат.
+GET доступен во время сверки. Незавершённая запись сохраняется после рестарта.
+Нельзя подтвердить устаревший `pending` или снять блокировку при действующей
+операции. В UI сначала сохраните либо отмените изменения прав.
+
+Отдельный случай: **Directory paused** (`linux:uid-review:...`). Для Linux SSH
+и remote-agent вне Fleet привязка теперь учитывает пару UID и логина: повторное
+использование UID другим логином не переносит права и внешний ID. Старые связи
+только по UID блокируют и чтение, и запись (409). Сверьте учётные записи с IDM,
+нажмите **Confirm reconciliation**, заново импортируйте пользователей. Удаляются
+только прежние связи UID, не учётные записи Linux. Fleet использует логин.
+
+Ищите `scim.config.conflict` (конфликт версий), `scim.directory.changed`
+(смена каталога), `scim.identity.conflict`, `scim.validation.failed`,
+`scim.directory.incomplete`, `connector.groupMapping.failed` и
+`scim.reconciliation.required`. Не включайте в логи тела запросов и пароли.
+Временный Verbose добавляет `scim.request` без значений фильтров и тела.
+401: проверьте пару и UUID; 403: HTTPS/прокси и режим чтения; 404: путь, ID
+или глобальное отключение; 405: неподдерживаемый метод.
+
+Локальная проверка: `npm run test:scim` (SQLite) и
+`npm run test:scim -- --postgres` (временный PostgreSQL в Docker).
+Требуются OpenSSL и Chrome. Не запускайте параллельно: тесты генерируют
+Prisma Client и пересобирают приложение. Две CMDBuild моделируются на уровне
+HTTP. ConsultantPlus проверяется на локальном HTTPS-эмуляторе с 503 УЗ,
+без внешнего входа и отправки писем. Для полностью локального прогона оставьте
+`SCIM_SMOKE_CMDB_CONFIG` и `SCIM_SMOKE_LINUX_CONFIG` незаданными. Необязательный `SCIM_SMOKE_CMDB_CONFIG` с JSON конфигурации добавляет
+проверку реальной CMDBuild только на чтение. Не сохраняйте его в Git.
 
 ## Создание TargetSystem
 
@@ -173,13 +501,20 @@ Common IDM group mapping:
   выключенном mapping common `groups` и `defaultGroups` игнорируются.
 - `postgres-role` и `mssql-login` применяют включенный mapping как роли,
   назначаемые пользователю при `user.create`/`user.update`.
+  MSSQL проверяет роли и permissions перед изменением, применяет изменения
+  в транзакции. Конфликт с существующим пользователем БД не даёт его присвоить.
 - `linux` сохраняет прежние поля `serverGroups`, `posixGroups` и независимое
   `defaultGroups` для POSIX default groups; при включенном generic mapping
-  используйте `groupMappingTarget=posix|server`.
+  укажите `groupMappingTarget=posix|server` явно в Fleet. Новый выбор по умолчанию
+  в форме: `posix`. В прежних настройках без значения подтвердите назначение:
+  POSIX-группы учётной записи или Server Groups для выбора узлов. При совпадении
+  с явно заданными группами дубликаты удаляются.
 - `passwork` до `user.create` резолвит user group и после успешного создания
   вызывает membership endpoint `/user-groups/{id}/add-users`. Raw `groups` в
   `/users` не передается; если group lookup неуспешен, пользователь не
-  создается.
+  создается. Для назначения используется только ID из ответа создания.
+  Ошибка назначения после создания требует сверки пользователя и его групп,
+  даже если HTTP-статус назначения был 200.
 - Для коннекторов без group semantics generic `groups` не является общим
   разрешением на выдачу прав.
 
@@ -539,8 +874,12 @@ curl -X POST http://localhost:3010/admin/target-systems \
       "baseUrl": "https://login.consultant.ru",
       "apiBaseUrl": "https://cloud.consultant.ru",
       "allowedHosts": ["login.consultant.ru", "cloud.consultant.ru"],
-      "login": "REPLACE_WITH_OPERATOR_LOGIN",
-      "password": "REPLACE_WITH_SECRET",
+      "loginEnv": "CONSULTANT_PLUS_OPERATOR_LOGIN",
+      "passwordEnv": "CONSULTANT_PLUS_OPERATOR_PASSWORD",
+      "directoryEnabled": true,
+      "userListPath": "/cloud/cgi/online.cgi",
+      "userListPageSize": 25,
+      "scimDeleteEnabled": false,
       "protectedOperatorLogin": "1393020",
       "managedLoginPrefix": "REPLACE_WITH_OPERATOR_LOGIN",
       "userCreatePath": "/cloud/cgi/online.cgi?",
@@ -600,14 +939,14 @@ curl -X POST http://localhost:3010/admin/target-systems \
   }'
 ```
 
-`consultant-plus` connector is intentionally conservative. It supports
-`system.test`, `schema.get`, and only configured write operations:
+`consultant-plus` поддерживает `system.test`, `schema.get` и настроенные операции записи:
 `user.create`, `user.update`, `user.changePassword`, `user.disable`,
 `user.lock`, `user.delete`. По authenticated browser/manual анализу от
 2026-07-06 подтвержден cloud admin CGI surface:
 
 - `GET https://cloud.consultant.ru/cloud/cgi/online.cgi?req=admin&op=admusrlist`
-  возвращает список пользователей и использовался только для проверки.
+  возвращает страницы XML для `user.search`, `user.get`, `user.resolve`, `sync.full`
+  и сверки SCIM при `directoryEnabled=true` (по умолчанию выключено).
 - `POST https://cloud.consultant.ru/cloud/cgi/online.cgi?` создает
   пользователя form payload `req=admin`, `op=admadd`, `rnd`, `login`, `email`,
   `fio`.
@@ -625,9 +964,11 @@ curl -X POST http://localhost:3010/admin/target-systems \
 `lyapin@gkm.ru` отправляется как `login=lyapin`. Для block/delete connector
 вычисляет `managedLogin` как `<managedLoginPrefix>#<pureLogin>`, например
 `1393020#lyapin`. Если `managedLoginPrefix` не указан, используется
-операторский `config.login`. Read/search/enable/unlock/group/sync operations
-remain unsupported; public `user.search` для поиска пользователя не вызывается.
-It also refuses operations that target `protectedOperatorLogin` directly.
+операторский `config.login`. Через webhook передавайте полный логин в
+`payload.params.id` для `user.get` или `payload.params.login` для `user.resolve`.
+`user.search` фильтрует логины по подстроке `filter`, принимает `offset` с нуля и
+`limit` до 500. `sync.full` возвращает `users` и пустой `groups`. Не поддерживаются
+enable/unlock, группы и инкрементальная синхронизация. Оператор защищён от изменений.
 
 URL policy is deny-by-default outside ConsultantPlus: `baseUrl`, `apiBaseUrl`
 and auth return redirects must use HTTPS and a host from `allowedHosts`.

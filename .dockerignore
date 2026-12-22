@@ -3,6 +3,16 @@
 AGENTS.md
 .agents
 .codex
+.env
+.env.*
+**/.env
+**/.env.*
+**/secrets
+secrets
+logs
+.tmp
+test-results
+playwright-report
 .npm
 coverage
 data

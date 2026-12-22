@@ -1,3 +1,4 @@
+import { directorySettingsError } from '../connectors/implementations/consultant-plus-connector/consultant-plus-directory';
 import {
   BadRequestException,
   ConflictException,
@@ -127,9 +128,72 @@ export class TargetSystemService {
           nextConfig ?? currentConfig,
         );
       }
+      // Renames keep SCIM IDs. Rebinding to a different directory revokes access.
+      const directoryChanged =
+        current &&
+        ((dto.type !== undefined && current.type !== dto.type) ||
+          (nextConfig &&
+            [
+              'baseUrl',
+              'apiPath',
+              'connectionString',
+              'connection',
+              'client',
+              'rolePrefix',
+              'loginPrefix',
+              'hostFingerprint',
+              'managedGroupPrefix',
+              'managedRolePrefix',
+              'defaultDatabase',
+              'host',
+              'port',
+              'provider',
+              'scimProfile',
+              ...(current.type === 'consultant-plus'
+                ? [
+                    'apiBaseUrl',
+                    'login',
+                    'loginEnv',
+                    'managedLoginPrefix',
+                    'userListPath',
+                  ]
+                : []),
+            ].some(
+              (key) =>
+                JSON.stringify(currentConfig[key]) !==
+                JSON.stringify(nextConfig[key]),
+            )));
       const item = await this.prisma.targetSystem.update({
-        where: { id },
+        where: {
+          id,
+          ...(current
+            ? {
+                type: current.type,
+                updatedAt: current.updatedAt,
+                directoryRevision: current.directoryRevision,
+              }
+            : {}),
+          ...(directoryChanged
+            ? {
+                scimAccess: {
+                  none: {
+                    OR: [
+                      { pending: { not: null } },
+                      { leaseUntil: { gt: new Date() } },
+                    ],
+                  },
+                },
+              }
+            : {}),
+        },
         data: {
+          ...(directoryChanged
+            ? {
+                directoryRevision: { increment: 1 },
+                scimAccess: { deleteMany: {} },
+                scimResources: { deleteMany: {} },
+              }
+            : {}),
           ...(dto.name !== undefined ? { name: dto.name } : {}),
           ...(dto.type !== undefined ? { type: dto.type } : {}),
           ...(dto.label !== undefined ? { label: dto.label } : {}),
@@ -142,8 +206,21 @@ export class TargetSystemService {
           ...(dto.enabled !== undefined ? { enabled: dto.enabled } : {}),
         },
       });
+      if (directoryChanged)
+        this.logger.log({
+          event: 'scim.directory.changed',
+          targetSystemId: id,
+          directoryRevision: item.directoryRevision,
+        });
       return this.toPublicTargetSystem(item);
     } catch (error: unknown) {
+      if (
+        (dto.type !== undefined || dto.config !== undefined) &&
+        this.isPrismaError(error, 'P2025')
+      )
+        throw new ConflictException(
+          'Directory changed or reconciliation required',
+        );
       this.handlePrismaMutationError(error);
     }
   }
@@ -196,6 +273,10 @@ export class TargetSystemService {
     config: Record<string, unknown>,
   ): void {
     this.validateCommonGroupMappingConfig(type, config);
+    if (type === 'consultant-plus' && config.directoryEnabled === true) {
+      const issue = directorySettingsError(config);
+      if (issue) throw new BadRequestException(issue);
+    }
 
     if (type !== 'cmdbuild') {
       return;
@@ -238,6 +319,19 @@ export class TargetSystemService {
     this.validateGroupMappingMode(config['groupMappingMode']);
     if (type === 'linux') {
       this.validateLinuxGroupMappingTarget(config['groupMappingTarget']);
+      if (
+        this.booleanConfig(config.groupMappingEnabled) &&
+        !config.groupMappingTarget
+      ) {
+        this.logger.warn({
+          event: 'connector.groupMapping.failed',
+          type,
+          reason: 'missingTarget',
+        });
+        throw new BadRequestException(
+          'Linux groupMappingTarget is required when mapping is enabled',
+        );
+      }
     }
     if (
       config['defaultGroups'] !== undefined &&

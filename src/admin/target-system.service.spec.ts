@@ -188,6 +188,17 @@ describe('TargetSystemService', () => {
       expect(prisma.targetSystem.create).not.toHaveBeenCalled();
     });
 
+    it('requires the Linux mapping destination before enabling POSIX or fleet mapping', async () => {
+      await expect(
+        service.create({
+          name: 'linux',
+          type: 'linux',
+          label: 'Linux',
+          config: { provider: 'ssh-sudo-fleet', groupMappingEnabled: true },
+        }),
+      ).rejects.toThrow('groupMappingTarget');
+      expect(prisma.targetSystem.create).not.toHaveBeenCalled();
+    });
     it('should reject invalid Linux group mapping target', async () => {
       await expect(
         service.create({

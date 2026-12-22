@@ -17,7 +17,213 @@ tags:
   - name: Admin
   - name: Auth
   - name: Metrics
+  - name: SCIM
 paths:
+  /scim/v2/{directory}/{collection}:
+    parameters:
+      - $ref: "#/components/parameters/Directory"
+      - $ref: "#/components/parameters/ScimCollection"
+    get:
+      tags: [SCIM]
+      summary: Схемы, возможности и поиск в каталоге
+      description: "Поток: IF-013. Операции ограничиваются профилем каталога."
+      security:
+        - scimBasic: []
+      responses:
+        "200":
+          description: Результат операции.
+        default:
+          description: Ошибка запроса или целевой системы.
+    post:
+      tags: [SCIM]
+      summary: Создание User или Group
+      description: "Поток: IF-013. Операции ограничиваются профилем каталога."
+      security:
+        - scimBasic: []
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema: { type: object }
+      responses:
+        "201":
+          description: Результат операции.
+        default:
+          description: Ошибка запроса или целевой системы.
+  /scim/v2/{directory}/{collection}/{id}:
+    parameters:
+      - $ref: "#/components/parameters/Directory"
+      - $ref: "#/components/parameters/ScimCollection"
+      - $ref: "#/components/parameters/EntityId"
+    get:
+      tags: [SCIM]
+      summary: Чтение ресурса по идентификатору
+      description: "Поток: IF-013. Операции ограничиваются профилем каталога."
+      security:
+        - scimBasic: []
+      responses:
+        "200":
+          description: Результат операции.
+        default:
+          description: Ошибка запроса или целевой системы.
+    patch:
+      tags: [SCIM]
+      summary: Одно изменение атрибута или членства
+      description: >-
+        Поток: IF-013. ConsultantPlus поддерживает изменение displayName или emails
+        и отдельную команду replace urn:idmmw:params:scim:schemas:extension:consultant-plus:2.0:User:resetPassword
+        со значением true при разрешении user.resetPassword. Приём команды не подтверждает доставку письма.
+      security:
+        - scimBasic: []
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: Результат операции.
+        default:
+          description: Ошибка запроса или целевой системы.
+    put:
+      tags: [SCIM]
+      summary: Замена в тестовом каталоге
+      description: "Поток: IF-013. Операции ограничиваются профилем каталога."
+      security:
+        - scimBasic: []
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: Результат операции.
+        default:
+          description: Ошибка запроса или целевой системы.
+    delete:
+      tags: [SCIM]
+      summary: Физическое удаление
+      description: "Поток: IF-013. Для ConsultantPlus нужны userDeletePath, scimDeleteEnabled и разрешение user.delete."
+      security:
+        - scimBasic: []
+      responses:
+        "204":
+          description: Удаление подтверждено.
+        default:
+          description: Ошибка запроса или целевой системы.
+  /admin/target-systems/{id}/scim:
+    parameters:
+      - $ref: "#/components/parameters/EntityId"
+      - name: scope
+        in: query
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Admin]
+      summary: Профиль SCIM и доступные операции
+      description: "Поток: IF-003. Операции ограничиваются профилем каталога."
+      security:
+        - adminSession: []
+      responses:
+        "200":
+          description: Настройки, revision прав, directoryRevision каталога и pending для сверки.
+        default:
+          description: Ошибка запроса или целевой системы.
+    patch:
+      tags: [Admin]
+      summary: Сохранить права SCIM
+      description: "Поток: IF-003. Операции ограничиваются профилем каталога."
+      security:
+        - adminSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, directoryRevision, enabled, readOnly]
+              properties:
+                revision: { type: integer, minimum: 0 }
+                directoryRevision: { type: integer, minimum: 0 }
+                enabled: { type: boolean }
+                readOnly: { type: boolean }
+                allowed: { type: array, items: { type: string } }
+      responses:
+        "200":
+          description: Сохранённые настройки и новые версии.
+        "409":
+          description: Перечитайте настройки и проверьте актуальность прав.
+        default:
+          description: Ошибка запроса или целевой системы.
+  /admin/target-systems/{id}/scim/rotate:
+    parameters:
+      - $ref: "#/components/parameters/EntityId"
+      - name: scope
+        in: query
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Admin]
+      summary: Выпустить новый ключ SCIM
+      description: "Поток: IF-003. Операции ограничиваются профилем каталога."
+      security:
+        - adminSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, directoryRevision]
+              properties:
+                revision: { type: integer, minimum: 0 }
+                directoryRevision: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Пароль выдаётся однократно.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [password, revision, directoryRevision]
+                properties:
+                  password: { type: string, format: password }
+                  revision: { type: integer }
+                  directoryRevision: { type: integer }
+        "409":
+          description: Конфликт версий. Ключ не изменён этим запросом.
+        default:
+          description: Ошибка запроса или целевой системы.
+  /admin/target-systems/{id}/scim/reconcile:
+    parameters:
+      - $ref: "#/components/parameters/EntityId"
+      - name: scope
+        in: query
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Admin]
+      summary: Подтвердить ручную сверку
+      description: "Поток: IF-003. Операции ограничиваются профилем каталога."
+      security:
+        - adminSession: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [pending]
+              properties:
+                pending: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Сверка подтверждена. Для linux:uid-review удаляются старые связи только по UID.
+        "409":
+          description: Операция ещё активна или идентификатор сверки изменился.
+        default:
+          description: Ошибка запроса или целевой системы.
   /health:
     get:
       tags: [Health]
@@ -589,6 +795,10 @@ paths:
           description: Результат проверки в формате connector.
 components:
   securitySchemes:
+    scimBasic:
+      type: http
+      scheme: basic
+      description: Ключ каталога только по HTTPS.
     adminSession:
       type: apiKey
       in: cookie
@@ -599,6 +809,19 @@ components:
       name: x-idmmw-signature
       description: HMAC header конкретного deployment при INTEGRATION_AUTH_ENABLED=true.
   parameters:
+    Directory:
+      name: directory
+      in: path
+      required: true
+      description: UUID TargetSystem или UUID TargetSystem и Server Group через тильду.
+      schema: { type: string }
+    ScimCollection:
+      name: collection
+      in: path
+      required: true
+      schema:
+        type: string
+        enum: [Users, Groups, ServiceProviderConfig, Schemas, ResourceTypes]
     TargetSystem:
       name: targetSystem
       in: path

@@ -37,6 +37,7 @@ const adminUiApiExcludes = [
   '/auth/{*any}',
   '/health/{*any}',
   '/idm/{*any}',
+  '/scim/{*any}',
   '/idm-emulator/{*any}',
   '/metrics/{*any}',
   '/mock-idm/{*any}',

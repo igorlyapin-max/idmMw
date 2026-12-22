@@ -194,6 +194,67 @@ describe('PassworkConnectorService', () => {
       });
     });
 
+    function createWithInputId() {
+      return service.execute({
+        operation: 'user.create',
+        targetSystem: 'passwork-prod',
+        payload: {
+          config: {
+            ...config(),
+            groupMappingEnabled: true,
+            groupMappingMode: 'id',
+            defaultGroups: ['g1'],
+          },
+          data: { id: 'other-user', username: 'ivanov' },
+        },
+      });
+    }
+
+    it.each([{}, { id: ' ' }, { id: false }, { data: { id: null } }])(
+      'does not use input id when create returned no usable user id: %j',
+      async (response) => {
+        httpService.request.mockReturnValueOnce(of({ data: response }));
+        const result = await createWithInputId();
+        expect(result).toEqual({
+          success: false,
+          error:
+            'Passwork user.create did not return user id for group mapping',
+        });
+        expect(httpService.request).toHaveBeenCalledTimes(1);
+        expect(httpService.request).toHaveBeenCalledWith(
+          expect.objectContaining({
+            method: 'POST',
+            url: 'https://passwork.local/api/v1/users',
+          }),
+        );
+      },
+    );
+
+    it('reports partial creation when HTTP 200 rejects a membership', async () => {
+      httpService.request
+        .mockReturnValueOnce(of({ data: { id: 'created' } }))
+        .mockReturnValueOnce(of({ data: { success: false } }));
+      expect(await createWithInputId()).toEqual({
+        success: false,
+        error: 'Passwork user created but group assignment failed',
+      });
+    });
+
+    it('uses only the nested response id despite a different input id', async () => {
+      httpService.request
+        .mockReturnValueOnce(of({ data: { data: { id: 'created' } } }))
+        .mockReturnValueOnce(of({ data: { ok: true } }));
+      const result = await createWithInputId();
+      expect(result.success).toBe(true);
+      expect(httpService.request).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          url: 'https://passwork.local/api/v1/user-groups/g1/add-users',
+          data: { userIds: ['created'] },
+        }),
+      );
+    });
+
     it('should ignore default and incoming groups when Passwork group mapping is disabled', async () => {
       httpService.request.mockReturnValueOnce(of({ data: { id: 'u1' } }));
 

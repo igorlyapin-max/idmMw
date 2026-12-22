@@ -194,6 +194,10 @@ export class ConnectorRegistry implements OnModuleInit, OnModuleDestroy {
    * @param name  Either a static type ('rest', 'db', …)
    *              or a DB TargetSystem.name ('zabbix-prod', …).
    */
+  blueprint(type: string) {
+    return this.staticConnectors.get(type);
+  }
+
   get(name: string): Connector | undefined {
     return this.connectors.get(name);
   }

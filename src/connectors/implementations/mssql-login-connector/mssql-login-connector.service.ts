@@ -233,29 +233,91 @@ export class MssqlLoginConnectorService implements Connector {
     const login = this.login(data, {}, config);
     const password = this.password(data, true);
     const database = this.database(config, data);
-    const enabled = data.enabled !== false;
+    const enabled = data.enabled === undefined ? true : data.enabled;
+    if (typeof enabled !== 'boolean') {
+      throw new Error('Invalid MSSQL enabled: expected boolean');
+    }
+    const roles = this.roles(config, data);
+    const permissions = this.permissions(config, data);
+    const principal = this.bracket(login);
+    const use = `USE ${this.bracket(database)};`;
 
-    await this.exec(
-      pool,
-      `CREATE LOGIN ${this.bracket(login)} WITH PASSWORD = ${this.literal(password)}, CHECK_POLICY = ON`,
-    );
-    await this.exec(
-      pool,
-      `USE ${this.bracket(database)}; IF USER_ID(${this.literal(login)}) IS NULL CREATE USER ${this.bracket(login)} FOR LOGIN ${this.bracket(login)}`,
-    );
-    for (const role of this.roles(config, data)) {
+    // An uncommitted SQL Server login cannot authenticate. Keep every DDL
+    // request on this transaction, including the final disabled state.
+    await this.withLoginTransaction(pool, async (tx) => {
+      await this.checkGrants(tx, database, roles, permissions);
       await this.exec(
-        pool,
-        `USE ${this.bracket(database)}; ALTER ROLE ${this.bracket(role)} ADD MEMBER ${this.bracket(login)}`,
+        tx,
+        `CREATE LOGIN ${principal} WITH PASSWORD = ${this.literal(password)}, CHECK_POLICY = ON`,
+      );
+      // A pre-existing database principal is not the login we just created.
+      await this.exec(
+        tx,
+        `${use} CREATE USER ${principal} FOR LOGIN ${principal}`,
+      );
+      for (const role of roles) {
+        await this.exec(
+          tx,
+          `${use} ALTER ROLE ${this.bracket(role)} ADD MEMBER ${principal}`,
+        );
+      }
+      for (const permission of permissions) {
+        await this.applyPermission(tx, database, login, permission);
+      }
+      if (!enabled) {
+        await this.exec(tx, `ALTER LOGIN ${principal} DISABLE`);
+      }
+    });
+    return { login, database, enabled };
+  }
+
+  private async withLoginTransaction(
+    pool: sql.ConnectionPool,
+    write: (tx: sql.Transaction) => Promise<void>,
+  ): Promise<void> {
+    const tx = pool.transaction();
+    await tx.begin();
+    try {
+      await write(tx);
+      await tx.commit();
+    } catch (error) {
+      try {
+        await tx.rollback();
+      } catch {
+        this.logger.warn('MSSQL login rollback could not be confirmed');
+      }
+      throw error;
+    }
+  }
+
+  private async checkGrants(
+    tx: sql.Transaction,
+    database: string,
+    roles: string[],
+    permissions: NormalizedMssqlPermission[],
+  ): Promise<void> {
+    const checks = roles.map(
+      (role) =>
+        `IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE type = 'R' AND name = ${this.literal(role)}) THROW 50000, 'Unknown MSSQL role', 1;`,
+    );
+    for (const { permission, scope } of permissions) {
+      const [kind, target] = scope.split('::');
+      checks.push(
+        `IF NOT EXISTS (SELECT 1 FROM sys.fn_builtin_permissions(${this.literal(kind)}) WHERE permission_name = ${this.literal(permission)}) THROW 50000, 'Invalid MSSQL permission for scope', 1;`,
+      );
+      if (kind !== 'DATABASE') {
+        const lookup = kind === 'SCHEMA' ? 'SCHEMA_ID' : 'OBJECT_ID';
+        checks.push(
+          `IF ${lookup}(${this.literal(target)}) IS NULL THROW 50000, 'Unknown MSSQL permission target', 1;`,
+        );
+      }
+    }
+    if (checks.length) {
+      await this.exec(
+        tx,
+        `USE ${this.bracket(database)}; ${checks.join('\n')}`,
       );
     }
-    for (const permission of this.permissions(config, data)) {
-      await this.applyPermission(pool, database, login, permission);
-    }
-    if (!enabled) {
-      await this.exec(pool, `ALTER LOGIN ${this.bracket(login)} DISABLE`);
-    }
-    return { login, database, enabled };
   }
 
   private async updateLogin(
@@ -266,28 +328,36 @@ export class MssqlLoginConnectorService implements Connector {
   ): Promise<Record<string, unknown>> {
     const login = this.login(data, params, config);
     const database = this.database(config, data);
-    if (typeof data.enabled === 'boolean') {
-      await this.exec(
-        pool,
-        `ALTER LOGIN ${this.bracket(login)} ${data.enabled ? 'ENABLE' : 'DISABLE'}`,
-      );
+    const roles = this.roles(config, data, false);
+    const permissions = this.permissions(config, data, false);
+    if (data.enabled !== undefined && typeof data.enabled !== 'boolean') {
+      throw new Error('Invalid MSSQL enabled: expected boolean');
     }
-    for (const role of this.roles(config, data, false)) {
-      await this.exec(
-        pool,
-        `USE ${this.bracket(database)}; ALTER ROLE ${this.bracket(role)} ADD MEMBER ${this.bracket(login)}`,
-      );
-    }
-    for (const permission of this.permissions(config, data, false)) {
-      await this.applyPermission(pool, database, login, permission);
-    }
+    await this.withLoginTransaction(pool, async (tx) => {
+      await this.checkGrants(tx, database, roles, permissions);
+      if (typeof data.enabled === 'boolean') {
+        await this.exec(
+          tx,
+          `ALTER LOGIN ${this.bracket(login)} ${data.enabled ? 'ENABLE' : 'DISABLE'}`,
+        );
+      }
+      for (const role of roles) {
+        await this.exec(
+          tx,
+          `USE ${this.bracket(database)}; ALTER ROLE ${this.bracket(role)} ADD MEMBER ${this.bracket(login)}`,
+        );
+      }
+      for (const permission of permissions) {
+        await this.applyPermission(tx, database, login, permission);
+      }
+    });
     return {
       login,
       database,
       changed:
         typeof data.enabled === 'boolean' ||
-        this.roles(config, data, false).length > 0 ||
-        this.permissions(config, data, false).length > 0,
+        roles.length > 0 ||
+        permissions.length > 0,
     };
   }
 
@@ -463,7 +533,7 @@ export class MssqlLoginConnectorService implements Connector {
   }
 
   private async applyPermission(
-    pool: sql.ConnectionPool,
+    pool: sql.ConnectionPool | sql.Transaction,
     database: string,
     login: string,
     permission: NormalizedMssqlPermission,
@@ -475,13 +545,66 @@ export class MssqlLoginConnectorService implements Connector {
     );
   }
 
+  async directory(
+    config: MssqlLoginConfig,
+    groups: boolean,
+    rolePrefix: string,
+  ) {
+    if (!config.loginPrefix || !rolePrefix || !config.defaultDatabase)
+      throw new Error('Missing directory namespace');
+    const database = this.database(config, {});
+    const pool = await this.connect(config);
+    try {
+      const request = pool
+        .request()
+        .input('logins', sql.NVarChar, config.loginPrefix)
+        .input('roles', sql.NVarChar, rolePrefix);
+      const managed = `r.type='R' AND r.is_fixed_role=0 AND r.name<>'public' AND LEFT(r.name,LEN(@roles))=@roles`;
+      const result = await request.query<{
+        _id: string;
+        name?: string;
+        username?: string;
+        active?: boolean;
+        memberships?: string;
+      }>(
+        `USE ${this.bracket(database)}; ` +
+          (groups
+            ? `SELECT CONVERT(varchar(172),r.sid,2) AS _id,r.name FROM sys.database_principals r WHERE ${managed} ORDER BY r.principal_id`
+            : `SELECT CONVERT(varchar(172),l.sid,2) AS _id,l.name AS username,CAST(1-l.is_disabled AS bit) AS active,
+         (SELECT CONVERT(varchar(172),r.sid,2) AS _id FROM sys.database_role_members m
+          JOIN sys.database_principals r ON r.principal_id=m.role_principal_id
+          WHERE m.member_principal_id=u.principal_id AND ${managed} FOR JSON PATH) AS memberships
+         FROM sys.sql_logins l JOIN sys.database_principals u ON l.sid=u.sid AND u.name=l.name
+         WHERE LEFT(l.name,LEN(@logins))=@logins AND l.principal_id<>1 ORDER BY l.principal_id`),
+      );
+      return result.recordset
+        .map(({ _id, memberships, ...row }) => ({
+          ...row,
+          _id: database + ':' + _id,
+          userGroups: memberships
+            ? (JSON.parse(memberships) as unknown)
+            : undefined,
+        }))
+        .map((row) => ({
+          ...row,
+          userGroups: Array.isArray(row.userGroups)
+            ? (row.userGroups as { _id: string }[]).map((g) => ({
+                _id: database + ':' + g._id,
+              }))
+            : undefined,
+        }));
+    } finally {
+      await pool.close();
+    }
+  }
+
   private async connect(config: MssqlLoginConfig): Promise<sql.ConnectionPool> {
     const pool = new sql.ConnectionPool(this.connectionString(config));
     return pool.connect();
   }
 
   private async exec(
-    pool: sql.ConnectionPool,
+    pool: sql.ConnectionPool | sql.Transaction,
     statement: string,
   ): Promise<void> {
     await pool.request().query(statement);
@@ -554,37 +677,46 @@ export class MssqlLoginConnectorService implements Connector {
     );
   }
 
+  private optionalArray(value: unknown, field: string): unknown[] {
+    if (value === undefined) return [];
+    if (!Array.isArray(value)) {
+      throw new Error(`Invalid MSSQL ${field}: expected array`);
+    }
+    return value as unknown[];
+  }
+
   private roles(
     config: MssqlLoginConfig,
     data: MssqlUserData,
     includeDefaults = true,
   ): string[] {
-    const payloadRoles = Array.isArray(data.roles)
-      ? data.roles.filter((role): role is string => typeof role === 'string')
-      : [];
     const mapping = groupMappingSettings(config);
-    const mappedGroups = mapping.enabled
-      ? groupRefValues(data.groups, mapping.mode, 'groups').map(String)
-      : [];
-    const defaultGroups =
-      includeDefaults && mapping.enabled && config.defaultGroups !== undefined
-        ? groupRefValues(
-            config.defaultGroups,
-            mapping.mode,
-            'defaultGroups',
-          ).map(String)
-        : [];
+    const mappedGroups = (value: unknown, field: string): string[] => {
+      if (!mapping.enabled) return [];
+      const groups = this.optionalArray(value, field);
+      const refs = groupRefValues(groups, mapping.mode, field);
+      if (refs.length !== groups.length) {
+        throw new Error(`Invalid MSSQL ${field} item`);
+      }
+      return refs.map(String);
+    };
     const roles = [
-      ...(includeDefaults ? (config.defaultDatabaseRoles ?? []) : []),
-      ...defaultGroups,
-      ...payloadRoles,
-      ...mappedGroups,
+      ...(includeDefaults
+        ? this.optionalArray(
+            config.defaultDatabaseRoles,
+            'defaultDatabaseRoles',
+          )
+        : []),
+      ...(includeDefaults
+        ? mappedGroups(config.defaultGroups, 'defaultGroups')
+        : []),
+      ...this.optionalArray(data.roles, 'roles'),
+      ...mappedGroups(data.groups, 'groups'),
     ];
-    return roles
-      .filter(
-        (role): role is string => typeof role === 'string' && role.length > 0,
-      )
-      .map((role) => this.validateIdentifier(role, 'MSSQL role'));
+    return roles.map((role) => {
+      if (typeof role !== 'string') throw new Error('Invalid MSSQL role');
+      return this.validateIdentifier(role, 'MSSQL role');
+    });
   }
 
   private permissions(
@@ -592,12 +724,11 @@ export class MssqlLoginConnectorService implements Connector {
     data: MssqlUserData,
     includeDefaults = true,
   ): NormalizedMssqlPermission[] {
-    const payload: unknown[] = Array.isArray(data.permissions)
-      ? data.permissions
-      : [];
     const permissions = [
-      ...(includeDefaults ? (config.defaultPermissions ?? []) : []),
-      ...payload,
+      ...(includeDefaults
+        ? this.optionalArray(config.defaultPermissions, 'defaultPermissions')
+        : []),
+      ...this.optionalArray(data.permissions, 'permissions'),
     ];
     return permissions.map((item) => {
       if (typeof item !== 'object' || item === null || Array.isArray(item)) {
@@ -629,7 +760,8 @@ export class MssqlLoginConnectorService implements Connector {
   }
 
   private permissionScopeValue(value: unknown): string {
-    const scope = this.firstString(value) ?? 'DATABASE';
+    const scope = value === undefined ? 'DATABASE' : this.firstString(value);
+    if (!scope) throw new Error('Invalid MSSQL permission scope');
     if (scope === 'DATABASE') {
       return scope;
     }

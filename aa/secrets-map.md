@@ -5,6 +5,7 @@
 
 | ID потока | Класс secret / credential | Где хранится | Где используется | Триггер/частота rotation | Правила безопасного обращения |
 | --- | --- | --- | --- | --- | --- |
+| IF-013 | Пароль SCIM Basic | защищённая строка подключения IDM, только хеш в ScimAccess | HTTPS одного каталога | немедленная ротация в Target Systems при смене владельца или компрометации | показывается однократно; не использовать ключи разных систем совместно |
 | IF-001, IF-002, IF-010 | `INTEGRATION_AUTH_SECRET` | deployment secret source / PAM reference | HMAC auth для IDM-facing endpoints и protected metrics | platform policy; rotate on exposure или IDM integration rollover | не commit'ить; проверять обновление всех IDM callers |
 | IF-003 | `ADMIN_AUTH_LOCAL_PASSWORD` | deployment secret source / PAM reference | local admin login | human access policy; rotate on staff change/exposure | production должен использовать strong value или SSO |
 | IF-003 | `ADMIN_AUTH_SESSION_SECRET` | deployment secret source / PAM reference | admin session cookie signing | rotate on exposure; требуется coordinated restart | invalidates sessions |

@@ -1,4 +1,5 @@
 import { NestFactory } from '@nestjs/core';
+import { configureScimBody } from './inbound/scim/scim.controller';
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
 import { ConfigService } from '@nestjs/config';
 import { Logger } from 'nestjs-pino';
@@ -19,6 +20,7 @@ async function bootstrap(): Promise<void> {
     ...(httpsOptions ? { httpsOptions: httpsOptions as never } : {}),
   });
   app.useLogger(app.get(Logger));
+  configureScimBody(app);
   app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
 
   const configService = app.get(ConfigService);

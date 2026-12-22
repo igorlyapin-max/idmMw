@@ -37,6 +37,10 @@ pnpm-debug.log*
 
 # Local dev / agent tooling
 AGENTS.md
+.codex/
+secrets/
+test-results/
+playwright-report/
 .tmp/
 .agents/
 .omk/

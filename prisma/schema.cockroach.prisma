@@ -52,6 +52,7 @@ model IdempotencyKey {
 }
 
 model TargetSystem {
+  directoryRevision Int @default(0)
   id        String   @id @default(uuid())
   name      String   @unique
   type      String
@@ -63,8 +64,40 @@ model TargetSystem {
   linuxHosts LinuxHost[]
   linuxServerGroups LinuxServerGroup[]
   linuxCredentialProfiles LinuxCredentialProfile[]
+  scimAccess ScimAccess[]
+  scimResources ScimResource[]
 
   @@index([type, enabled])
+}
+
+model ScimAccess {
+  targetSystemId String
+  scope          String   @default("")
+  allowed        String   @default("[]")
+  pending        String?
+  fakeState      String?
+  revision       Int      @default(0)
+  enabled        Boolean  @default(false)
+  readOnly       Boolean  @default(true)
+  keyHash        String?
+  leaseId        String?
+  leaseUntil     DateTime?
+  targetSystem   TargetSystem @relation(fields: [targetSystemId], references: [id], onDelete: Cascade)
+
+  @@id([targetSystemId, scope])
+}
+
+model ScimResource {
+  directoryRevision Int @default(0)
+  id             String   @id @default(uuid())
+  targetSystemId String
+  kind           String
+  nativeId       String
+  externalId     String?
+  targetSystem   TargetSystem @relation(fields: [targetSystemId], references: [id], onDelete: Cascade)
+
+  @@unique([targetSystemId, kind, nativeId])
+  @@unique([targetSystemId, kind, externalId])
 }
 
 model AdminRole {

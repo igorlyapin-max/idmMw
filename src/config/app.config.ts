@@ -14,6 +14,8 @@ export const appConfigSchema = z
       .enum(['development', 'production', 'test'])
       .default('development'),
     PORT: z.string().transform(Number).default(3010),
+    SCIM_PUBLIC_ORIGIN: z.string().optional(),
+    SCIM_TRUSTED_PROXY_CIDRS: z.string().optional(),
     DATABASE_URL: z.string().min(1),
     DATABASE_PROVIDER: z.enum(['postgresql', 'sqlite']).default('postgresql'),
     DATABASE_FLAVOR: z
