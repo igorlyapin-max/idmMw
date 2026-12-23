@@ -15,22 +15,43 @@ RUN set -eu; \
   fi
 ENV NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/idmmw/customer-ca.crt
 
-FROM node-build-base AS backend-build
+FROM node-build-base AS dependency-base
+ARG BUILD_DEPENDENCY_MODE=public
+ARG BUILD_DOWNLOAD_RETRIES=3
+ARG BUILD_DOWNLOAD_TIMEOUT_SECONDS=180
+COPY scripts/build-dependencies.cjs /opt/
 
+FROM dependency-base AS prisma-engines
 WORKDIR /app
+ARG PRISMA_ENGINES_MIRROR
+ARG PRISMA_BUNDLE_SHA256
+COPY scripts/prisma-engines.cjs /opt/
+COPY package-lock.json ./
+RUN --mount=type=secret,id=prisma_token \
+    --mount=type=bind,source=build-inputs/prisma,target=/app/build-inputs/prisma \
+    node /opt/prisma-engines.cjs
+
+FROM scratch AS prisma-export
+COPY --from=prisma-engines /opt/engines/ /
+
+FROM dependency-base AS npm-base
+ARG NPM_CONFIG_REGISTRY
+ENV NPM_CONFIG_AUDIT=false NPM_CONFIG_FUND=false CHECKPOINT_DISABLE=1
+
+FROM npm-base AS backend-build
+WORKDIR /app
+COPY --from=prisma-engines /root/.cache/prisma /root/.cache/prisma
+COPY scripts/prisma-engines.cjs /opt/
+COPY package.json package-lock.json ./
+RUN --mount=type=secret,id=npmrc node /opt/build-dependencies.cjs
+RUN --network=none node /opt/prisma-engines.cjs verify
 
 ARG PRISMA_SCHEMA=prisma/schema.prisma
-ENV NPM_CONFIG_AUDIT=false
-ENV NPM_CONFIG_FUND=false
-
-COPY package.json package-lock.json ./
-RUN npm ci --cache .npm --prefer-offline
-
 COPY prisma ./prisma
-RUN case "${PRISMA_SCHEMA}" in \
-    *sqlite*) DATABASE_URL="file:/tmp/idmmw-build.db" npx prisma generate --schema="${PRISMA_SCHEMA}" ;; \
-    *cockroach*) DATABASE_URL="postgresql://root@localhost:26257/defaultdb?sslmode=require" npx prisma generate --schema="${PRISMA_SCHEMA}" ;; \
-    *) DATABASE_URL="postgresql://idmmw:REPLACE_WITH_LOCAL_DB_CREDENTIAL@localhost:5432/idmmw" npx prisma generate --schema="${PRISMA_SCHEMA}" ;; \
+RUN --network=none case "${PRISMA_SCHEMA}" in \
+    *sqlite*) DATABASE_URL="file:/tmp/idmmw-build.db" ./node_modules/.bin/prisma generate --schema="${PRISMA_SCHEMA}" ;; \
+    *cockroach*) DATABASE_URL="postgresql://root@localhost:26257/defaultdb?sslmode=require" ./node_modules/.bin/prisma generate --schema="${PRISMA_SCHEMA}" ;; \
+    *) DATABASE_URL="postgresql://idmmw:REPLACE_WITH_LOCAL_DB_CREDENTIAL@localhost:5432/idmmw" ./node_modules/.bin/prisma generate --schema="${PRISMA_SCHEMA}" ;; \
   esac
 
 COPY nest-cli.json tsconfig.json tsconfig.build.json ./
@@ -40,32 +61,24 @@ RUN set -eu; \
     test -s "src/secrets/$file" || { echo "Missing src/secrets/$file in backend build context; check .dockerignore and the Git checkout" >&2; exit 1; }; \
   done
 RUN npm run build
-RUN npm prune --omit=dev
+RUN --network=none npm prune --offline --omit=dev && node /opt/prisma-engines.cjs generated
 
-FROM node-build-base AS admin-ui-build
-
+FROM npm-base AS admin-ui-build
 WORKDIR /app/ui
-ENV NPM_CONFIG_AUDIT=false
-ENV NPM_CONFIG_FUND=false
-
+COPY ui/package.json ui/package-lock.json ./
+RUN --mount=type=secret,id=npmrc node /opt/build-dependencies.cjs
 COPY VERSION /app/VERSION
 COPY scripts/check-vite-build-prereqs.mjs /app/scripts/check-vite-build-prereqs.mjs
-COPY ui/package.json ui/package-lock.json ./
-RUN npm ci --cache .npm --prefer-offline
 COPY ui/vite.config.ts ./
 RUN node /app/scripts/check-vite-build-prereqs.mjs /app/ui admin-ui
 COPY ui ./
 RUN npm run build
 
-FROM node-build-base AS idm-emulator-build
-
+FROM npm-base AS idm-emulator-build
 WORKDIR /app/idm-emulator
-ENV NPM_CONFIG_AUDIT=false
-ENV NPM_CONFIG_FUND=false
-
 COPY idm-emulator/package.json idm-emulator/package-lock.json ./
+RUN --mount=type=secret,id=npmrc node /opt/build-dependencies.cjs
 COPY scripts/check-vite-build-prereqs.mjs /app/scripts/check-vite-build-prereqs.mjs
-RUN npm ci --cache .npm --prefer-offline
 COPY idm-emulator/vite.config.ts ./
 RUN node /app/scripts/check-vite-build-prereqs.mjs /app/idm-emulator idm-emulator
 COPY idm-emulator ./
@@ -86,24 +99,37 @@ ENV PORT=3010
 RUN groupadd --system idmmw \
   && useradd --system --gid idmmw --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin idmmw
 
-RUN apt-get update --error-on=any \
-  && apt-get install -y --no-install-recommends ca-certificates openssl \
+ARG BUILD_DEPENDENCY_MODE=public
+ARG BUILD_DOWNLOAD_RETRIES=3
+ARG BUILD_DOWNLOAD_TIMEOUT_SECONDS=180
+ARG DEBIAN_MIRROR
+ARG DEBIAN_SECURITY_MIRROR
+RUN --mount=type=bind,source=scripts/build-dependencies.cjs,target=/tmp/build-dependencies.cjs \
+    --mount=type=secret,id=apt_auth,target=/etc/apt/auth.conf.d/customer.conf \
+  node /tmp/build-dependencies.cjs apt \
+  && opts="-o Acquire::Retries=$BUILD_DOWNLOAD_RETRIES -o Acquire::http::Timeout=$BUILD_DOWNLOAD_TIMEOUT_SECONDS -o Acquire::https::Timeout=$BUILD_DOWNLOAD_TIMEOUT_SECONDS" \
+  && if [ "$BUILD_DEPENDENCY_MODE" = corporate ]; then opts="$opts -o Acquire::https::AllowRedirect=false"; fi \
+  && apt-get $opts update --error-on=any \
+  && apt-get $opts install -y --no-install-recommends ca-certificates openssl \
   && if [ -s "$NODE_EXTRA_CA_CERTS" ]; then update-ca-certificates && cat "$NODE_EXTRA_CA_CERTS" >> /etc/ssl/certs/ca-certificates.crt && npm config set cafile /etc/ssl/certs/ca-certificates.crt --global; fi \
   && rm -rf /var/lib/apt/lists/*
 
-COPY --from=backend-build /app/package.json /app/package-lock.json ./
-COPY --from=backend-build /app/node_modules ./node_modules
-COPY --from=backend-build /app/dist ./dist
-COPY --from=backend-build /app/prisma ./prisma
-COPY --from=admin-ui-build /app/ui/dist ./ui/dist
-COPY --from=idm-emulator-build /app/idm-emulator/dist ./idm-emulator/dist
-COPY VERSION ./VERSION
+# Set ownership during copy. A later recursive chown duplicates node_modules in the image.
+COPY --from=backend-build --chown=idmmw:idmmw /app/package.json /app/package-lock.json ./
+COPY --from=backend-build --chown=idmmw:idmmw /app/node_modules ./node_modules
+COPY --from=backend-build --chown=idmmw:idmmw /app/dist ./dist
+COPY --from=backend-build --chown=idmmw:idmmw /app/prisma ./prisma
+COPY --from=admin-ui-build --chown=idmmw:idmmw /app/ui/dist ./ui/dist
+COPY --from=idm-emulator-build --chown=idmmw:idmmw /app/idm-emulator/dist ./idm-emulator/dist
+COPY --chown=idmmw:idmmw VERSION ./VERSION
+
+RUN --network=none CHECKPOINT_DISABLE=1 ./node_modules/.bin/prisma -v
 
 RUN set -eu; \
   mkdir -p /app/build /app/data /app/logs; \
   actual_artifact_sha256="$(cd /app/ui/dist && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"; \
   printf '%s\n' "$actual_artifact_sha256" > /app/build/runtime-artifact.sha256; \
-  chown -R idmmw:idmmw /app
+  chown idmmw:idmmw /app /app/ui /app/idm-emulator /app/data /app/logs /app/build /app/build/runtime-artifact.sha256
 
 ARG APP_VERSION=0.0.0.0
 ARG GIT_REVISION=unknown

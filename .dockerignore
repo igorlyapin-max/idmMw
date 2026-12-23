@@ -21,6 +21,16 @@ logs
 test-results
 playwright-report
 .npm
+**/.npmrc
+build-inputs/prisma/*
+!build-inputs/prisma/README.md
+!build-inputs/prisma/manifest.json
+!build-inputs/prisma/schema-engine.gz
+!build-inputs/prisma/schema-engine.gz.sha256
+!build-inputs/prisma/schema-engine.sha256
+!build-inputs/prisma/libquery_engine.so.node.gz
+!build-inputs/prisma/libquery_engine.so.node.gz.sha256
+!build-inputs/prisma/libquery_engine.so.node.sha256
 coverage
 data
 dist

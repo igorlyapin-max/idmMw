@@ -19,27 +19,31 @@ variables:
   LIGHTWEIGHT_MODE: 'true'
   NPM_CONFIG_AUDIT: 'false'
   NPM_CONFIG_FUND: 'false'
+  CHECKPOINT_DISABLE: '1'
+  # public (default): upstreams; corporate: explicit mirrors; local-engines: trusted Prisma bundle.
+  BUILD_DEPENDENCY_MODE: 'public'
+  BUILD_DOWNLOAD_RETRIES: '3'
+  BUILD_DOWNLOAD_TIMEOUT_SECONDS: '180'
 
 cache:
-  key:
-    files:
-      - package-lock.json
-      - ui/package-lock.json
-      - idm-emulator/package-lock.json
-  paths:
-    - .npm/
-    - ui/.npm/
-    - idm-emulator/.npm/
-  policy: pull-push
+  - key:
+      prefix: backend-$BUILD_DEPENDENCY_MODE
+      files: [package-lock.json]
+    paths: [.npm/_cacache/]
+  - key:
+      prefix: ui-$BUILD_DEPENDENCY_MODE
+      files: [ui/package-lock.json]
+    paths: [ui/.npm/_cacache/]
+  - key:
+      prefix: emulator-$BUILD_DEPENDENCY_MODE
+      files: [idm-emulator/package-lock.json]
+    paths: [idm-emulator/.npm/_cacache/]
 
 .backend_job:
   before_script:
-    - apt-get update
-    - apt-get install -y --no-install-recommends ca-certificates curl
-    - rm -rf /var/lib/apt/lists/*
     - node --version
     - npm --version
-    - npm ci --cache .npm --prefer-offline
+    - bash scripts/ci-install.sh
 
 backend:validate:
   extends: .backend_job
@@ -72,8 +76,8 @@ frontend:admin-ui:
   before_script:
     - node --version
     - npm --version
+    - bash scripts/ci-install.sh ui
     - cd ui
-    - npm ci --cache .npm --prefer-offline
   script:
     - npm run lint
     - npm run build
@@ -83,8 +87,8 @@ frontend:idm-emulator:
   before_script:
     - node --version
     - npm --version
+    - bash scripts/ci-install.sh idm-emulator
     - cd idm-emulator
-    - npm ci --cache .npm --prefer-offline
   script:
     - npm run lint
     - npm run build
@@ -128,6 +132,7 @@ runtime:smoke:
 
 .docker_job:
   image: docker:27-cli
+  cache: []
   services:
     - docker:27-dind
   stage: image
@@ -137,6 +142,12 @@ runtime:smoke:
   before_script:
     - apk add --no-cache bash coreutils curl git
     - docker version
+
+dependencies:restricted:
+  stage: validate
+  cache: []
+  script:
+    - node --test scripts/test-build-dependencies.cjs
 
 container:context:
   extends: .docker_job
@@ -149,11 +160,26 @@ container:context:
         - .gitlab-ci.yml
         - src/secrets/**/*
         - scripts/*image*.sh
+        - scripts/*dependenc*
+        - scripts/*prisma-engines*
+        - scripts/ci-install.sh
+        - '**/package-lock.json'
+        - package-lock.json
+        - apt/**/*
+        - build-inputs/**/*
         - scripts/test-docker-context.sh
         - scripts/check-customer-ca.cjs
   script:
     - bash scripts/test-docker-context.sh
-    - bash scripts/build-verified-image.sh --profile dev-sqlite --image "idmmw:dev-sqlite-$CI_COMMIT_SHORT_SHA"
+    - BUILD_COLD_CACHE=true bash scripts/build-verified-image.sh --profile dev-sqlite --image "idmmw:dev-sqlite-$CI_COMMIT_SHORT_SHA"
+
+# Use a runner with external CDN egress denied when corporate mirrors are configured.
+container:restricted:
+  extends: .docker_job
+  rules:
+    - if: '$BUILD_DEPENDENCY_MODE == "corporate" || $BUILD_DEPENDENCY_MODE == "local-engines"'
+  script:
+    - BUILD_COLD_CACHE=true bash scripts/build-verified-image.sh --profile dev-sqlite --image "idmmw:restricted-$CI_COMMIT_SHORT_SHA"
 
 container:verified:
   extends: .docker_job
@@ -161,6 +187,9 @@ container:verified:
     matrix:
       - IDMMW_IMAGE_PROFILE: dev-sqlite
         IDMMW_IMAGE_TAG: dev-sqlite
+        IDMMW_VERIFY_RUNTIME: 'true'
+      - IDMMW_IMAGE_PROFILE: sqlite-test
+        IDMMW_IMAGE_TAG: sqlite-test
         IDMMW_VERIFY_RUNTIME: 'true'
       - IDMMW_IMAGE_PROFILE: dev-postgres
         IDMMW_IMAGE_TAG: dev-postgres

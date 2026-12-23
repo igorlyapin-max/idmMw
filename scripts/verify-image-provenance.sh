@@ -149,7 +149,7 @@ if [ "$CHECK_RUNTIME" = "true" ]; then
     -e ENCRYPTION_ENABLED=false \
     --entrypoint sh \
     "$IMAGE" \
-    -c 'npx prisma db push --schema=prisma/schema.sqlite.prisma --skip-generate && node dist/main.js' >/dev/null
+    -c 'CHECKPOINT_DISABLE=1 ./node_modules/.bin/prisma db push --schema=prisma/schema.sqlite.prisma --skip-generate && node dist/main.js' >/dev/null
 
   RUNNING_IMAGE_ID="$(docker inspect --format '{{.Image}}' "$CONTAINER_NAME")"
   require_equal "running image id" "$RUNNING_IMAGE_ID" "$IMAGE_ID"

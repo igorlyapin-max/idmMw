@@ -18,14 +18,30 @@ for image in '' 'localhost:5000/idmmw:dev-sqlite:00.00.00.20' 'idmmw:' 'idmmw:ba
   check_reference "$image" 'Invalid --image'
 done
 
+check_dependency_error() {
+  local expected="$1" output
+  shift
+  if output="$(env -i PATH="$PATH" "$@" bash -ec 'source scripts/build-dependency-args.sh; dependency_args image' 2>&1)" ||
+    [[ "$output" != *"$expected"* || "$output" == *dummy-password* ]]; then
+    echo "Unexpected dependency validation result for $expected" >&2
+    exit 1
+  fi
+}
+check_dependency_error BUILD_DEPENDENCY_MODE BUILD_DEPENDENCY_MODE=invalid
+check_dependency_error PRISMA_BUNDLE_SHA256 BUILD_DEPENDENCY_MODE=local-engines
+check_dependency_error PRISMA_ENGINES_MIRROR BUILD_DEPENDENCY_MODE=corporate
+check_dependency_error NPM_CONFIG_REGISTRY BUILD_DEPENDENCY_MODE=corporate PRISMA_ENGINES_MIRROR=https://mirror.example/
+check_dependency_error NPM_CONFIG_REGISTRY NPM_CONFIG_REGISTRY=https://user:dummy-password@mirror.example
+
 # Export only synthetic files. Never copy the checkout or customer inputs into this probe.
 tmp="$(mktemp -d "$PWD/context-probe.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/input"
 cp .dockerignore "$tmp/input/"
 sources=(src/secrets/indeed-pam-aapm.client.ts src/secrets/secret-resolver.service.ts src/secrets/secrets.module.ts src/secrets/future.ts)
-private=(secrets/key.ts deploy/secrets/value src/secrets/local.json src/secrets/nested/key.ts src/secrets/.env.ts .env ui/.env.local certs/customer-ca/private.key)
-for path in "${sources[@]}" "${private[@]}" certs/customer-ca/test.crt certs/customer-ca/test.pem; do
+private=(secrets/key.ts deploy/secrets/value src/secrets/local.json src/secrets/nested/key.ts src/secrets/.env.ts .env ui/.env.local certs/customer-ca/private.key .npmrc ui/.npmrc build-inputs/prisma/private.key)
+portable=(build-inputs/prisma/manifest.json build-inputs/prisma/{libquery_engine.so.node,schema-engine}{.gz,.sha256,.gz.sha256})
+for path in "${sources[@]}" "${private[@]}" "${portable[@]}" certs/customer-ca/test.crt certs/customer-ca/test.pem; do
   mkdir -p "$tmp/input/$(dirname "$path")"
   touch "$tmp/input/$path"
 done
@@ -34,7 +50,7 @@ FROM scratch
 COPY . /
 DOCKER
 manifest="$(tar -tf "$tmp/export.tar")"
-for path in "${sources[@]}" certs/customer-ca/test.crt certs/customer-ca/test.pem; do
+for path in "${sources[@]}" "${portable[@]}" certs/customer-ca/test.crt certs/customer-ca/test.pem; do
   grep -Fqx "$path" <<<"$manifest" || { echo "Missing in Docker context: $path" >&2; exit 1; }
 done
 for path in "${sources[@]}"; do
@@ -48,6 +64,9 @@ for path in "${private[@]}"; do
     echo "Unexpected Docker input: $path" >&2
     exit 1
   fi
+  git check-ignore --no-index -q "$path" || { echo "Unexpected Git input: $path" >&2; exit 1; }
+done
+for path in "${portable[@]}"; do
   git check-ignore --no-index -q "$path" || { echo "Unexpected Git input: $path" >&2; exit 1; }
 done
 echo "Docker context, Git exclusions and image references passed"

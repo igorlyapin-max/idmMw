@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
+source scripts/build-dependency-args.sh
 
 PROFILE="dev-sqlite"
 IMAGE=""
@@ -25,6 +26,11 @@ Options:
   --no-runtime
 
 Environment:
+  BUILD_DEPENDENCY_MODE=public|corporate|local-engines
+  NPM_CONFIG_REGISTRY, PRISMA_ENGINES_MIRROR, DEBIAN_MIRROR, DEBIAN_SECURITY_MIRROR
+  PRISMA_BUNDLE_SHA256 (local-engines), NPMRC_FILE, PRISMA_TOKEN_FILE, APT_AUTH_FILE
+  BUILD_DOWNLOAD_RETRIES=3 BUILD_DOWNLOAD_TIMEOUT_SECONDS=180
+  BUILD_COLD_CACHE=true     Disable the first Docker build cache for CI checks
   CUSTOMER_CA_REQUIRED=true  Fail Docker build when certs/customer-ca has no *.crt or *.pem
 USAGE
 }
@@ -131,12 +137,17 @@ build_image() {
   local target_image="$1"
   local provenance="$2"
   local artifact_sha256="$3"
+  local cache_args=()
+  if [[ "${BUILD_COLD_CACHE:-false}" == true && "$provenance" == unverified-local ]]; then
+    cache_args+=(--no-cache)
+  fi
 
   log "docker build start image=${target_image} profile=${PROFILE} schema=${PRISMA_SCHEMA} provenance=${provenance}"
   docker build \
     --progress "$DOCKER_PROGRESS" \
+    "${cache_args[@]}" \
     --build-arg PRISMA_SCHEMA="$PRISMA_SCHEMA" \
-    --build-arg CUSTOMER_CA_REQUIRED="$CUSTOMER_CA_REQUIRED" \
+    "${DEPENDENCY_ARGS[@]}" \
     --build-arg APP_VERSION="$VERSION" \
     --build-arg GIT_REVISION="$REVISION" \
     --build-arg SOURCE_CLEAN=true \
@@ -190,7 +201,8 @@ case "$(git status --porcelain --untracked-files=all)" in
     ;;
 esac
 
-log "preflight passed"
+dependency_args image
+log "preflight passed dependency-mode=$BUILD_DEPENDENCY_MODE"
 trap cleanup EXIT INT TERM
 build_image "$ARTIFACT_IMAGE" "unverified-local" "unknown"
 ARTIFACT_SHA256="$(extract_artifact_sha256 "$ARTIFACT_IMAGE")"

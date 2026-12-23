@@ -24,6 +24,9 @@ secrets/
 # Customer CA build context
 certs/customer-ca/*
 !certs/customer-ca/README.md
+.npmrc
+/build-inputs/prisma/*
+!/build-inputs/prisma/README.md
 
 # Generated files
 /generated/prisma/
